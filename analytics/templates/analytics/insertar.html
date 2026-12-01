@@ -2,14 +2,21 @@
 
 {% block title %}Insertar Sorteo{% endblock %}
 
+{% block extra_head %}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css" crossorigin="anonymous">
+<script src="https://cdn.jsdelivr.net/npm/flatpickr" crossorigin="anonymous" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/flatpickr/dist/l10n/es.js" crossorigin="anonymous" defer></script>
+{% endblock %}
+
 {% block content %}
 <div class="max-w-7xl mx-auto">
     <h1 class="text-2xl font-bold text-gray-800 mb-2">Insertar Nuevo Sorteo</h1>
     <p class="text-sm text-gray-500 mb-6">Introduce manualmente los resultados de un sorteo.</p>
 
-    <div class="flex flex-wrap gap-2 mb-6">
+    <div class="flex flex-wrap gap-2 mb-6" role="navigation" aria-label="Tipo de sorteo">
         {% for t in tipos %}
         <a href="?tipo={{ t }}"
+           {% if t == tipo_activo %}aria-current="page"{% endif %}
            class="px-4 py-2 rounded text-sm font-medium transition
                   {% if t == tipo_activo %}
                       bg-primary-600 text-white shadow
@@ -24,22 +31,25 @@
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <!-- Columna del Formulario (izquierda) -->
         <div class="lg:col-span-2">
-            <form method="post" class="bg-white rounded-xl shadow p-6 space-y-5">
+            <form id="insertar-sorteo-form" method="post" class="bg-white rounded-xl shadow p-6 space-y-5">
                 {% csrf_token %}
 
                 {% if form.non_field_errors %}
-                <div class="bg-red-50 border-l-4 border-red-400 p-3 text-sm text-red-700 rounded">
+                <div role="alert" class="bg-red-50 border-l-4 border-red-400 p-3 text-sm text-red-700 rounded">
                     {{ form.non_field_errors }}
                 </div>
                 {% endif %}
 
-                <div class="grid grid-cols-2 gap-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                        <label class="block text-sm font-medium text-gray-600 mb-1">Tipo de sorteo</label>
+                        <label for="{{ form.tipo_sorteo.id_for_label }}" class="block text-sm font-medium text-gray-600 mb-1">Tipo de sorteo</label>
                         {{ form.tipo_sorteo }}
+                        {% for error in form.tipo_sorteo.errors %}
+                        <p class="text-red-500 text-xs mt-1">{{ error }}</p>
+                        {% endfor %}
                     </div>
                     <div>
-                        <label class="block text-sm font-medium text-gray-600 mb-1">Fecha (dd/mm/aaaa)</label>
+                        <label for="{{ form.fecha.id_for_label }}" class="block text-sm font-medium text-gray-600 mb-1">Fecha (dd/mm/aaaa)</label>
                         {{ form.fecha }}
                         {% for error in form.fecha.errors %}
                         <p class="text-red-500 text-xs mt-1">{{ error }}</p>
@@ -53,7 +63,7 @@
                         {% for field in form %}
                             {% if field.name|slice:":4" == "bola" %}
                             <div>
-                                <label class="block text-xs text-gray-500 mb-1">{{ field.label }}</label>
+                                <label for="{{ field.id_for_label }}" class="block text-xs text-gray-500 mb-1">{{ field.label }}</label>
                                 {{ field }}
                                 {% for error in field.errors %}
                                 <p class="text-red-500 text-xs mt-1">{{ error }}</p>
@@ -71,7 +81,7 @@
                         {% for field in form %}
                             {% if field.name|slice:":8" == "especial" %}
                             <div>
-                                <label class="block text-xs text-gray-500 mb-1">{{ field.label }}</label>
+                                <label for="{{ field.id_for_label }}" class="block text-xs text-gray-500 mb-1">{{ field.label }}</label>
                                 {{ field }}
                                 {% for error in field.errors %}
                                 <p class="text-red-500 text-xs mt-1">{{ error }}</p>
@@ -83,8 +93,9 @@
                 </fieldset>
                 {% endif %}
 
-                <button type="submit"
-                        class="w-full bg-primary-600 hover:bg-primary-700 text-white font-medium py-3 px-4 rounded transition shadow">
+                <button id="guardar-sorteo-btn"
+                        type="submit"
+                        class="w-full bg-primary-600 hover:bg-primary-700 disabled:opacity-60 text-white font-medium py-3 px-4 rounded transition shadow cursor-pointer">
                     Guardar Sorteo
                 </button>
             </form>
@@ -93,7 +104,7 @@
         <!-- Columna de Historial (derecha) -->
         <div class="lg:col-span-1">
             <div class="bg-white rounded-xl shadow p-5 border border-gray-100">
-                <h2 class="text-md font-semibold text-gray-700 mb-4 pb-2 border-b">Últimos 10 Sorteos</h2>
+                <h2 class="text-base font-semibold text-gray-700 mb-4 pb-2 border-b">Últimos 10 Sorteos</h2>
                 <div class="space-y-4 max-h-[500px] overflow-y-auto pr-1">
                     {% for sorteo in ultimos_sorteos %}
                     <div class="p-3 bg-gray-50/50 hover:bg-gray-50 rounded-lg border border-gray-100 transition">
@@ -101,7 +112,7 @@
                             <span class="text-xs font-bold text-gray-500">{{ sorteo.fecha|date:"d/m/Y" }}</span>
                             <span class="text-xs font-semibold px-2 py-0.5 rounded bg-primary-50 text-primary-700 capitalize">{{ sorteo.tipo_sorteo }}</span>
                         </div>
-                        
+
                         <div class="flex flex-wrap items-center gap-1.5 mb-1.5">
                             <span class="text-[10px] uppercase font-bold text-gray-400 mr-1">Bolas:</span>
                             {% for bola in sorteo.bolas %}
@@ -130,4 +141,48 @@
         </div>
     </div>
 </div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+    document.addEventListener("DOMContentLoaded", function() {
+        // Inicializar Flatpickr solo si aún no está instanciado
+        if (typeof flatpickr !== "undefined") {
+            document.querySelectorAll(".datepicker-input").forEach(function(el) {
+                if (!el._flatpickr) {
+                    flatpickr(el, {
+                        dateFormat: "d/m/Y",
+                        locale: "es",
+                        allowInput: true,
+                    });
+                }
+            });
+        }
+
+        // Cambio de tipo desde el select con confirmación si ya hay números escritos
+        const form = document.getElementById("insertar-sorteo-form");
+        const tipoSelect = document.getElementById("id_tipo_sorteo");
+        if (tipoSelect && form) {
+            let valorPrevio = tipoSelect.value;
+            tipoSelect.addEventListener("change", function() {
+                const tieneValores = Array.from(form.querySelectorAll('input[type="number"]'))
+                    .some(function(input) { return input.value.trim() !== ""; });
+                if (!tieneValores || window.confirm("¿Cambiar el tipo de sorteo? Se perderán los números introducidos.")) {
+                    window.location.href = "?tipo=" + encodeURIComponent(tipoSelect.value);
+                } else {
+                    tipoSelect.value = valorPrevio;
+                }
+            });
+
+            // Evitar doble envío al guardar
+            const submitBtn = document.getElementById("guardar-sorteo-btn");
+            form.addEventListener("submit", function() {
+                if (submitBtn) {
+                    submitBtn.disabled = true;
+                    submitBtn.textContent = "Guardando...";
+                }
+            });
+        }
+    });
+</script>
 {% endblock %}

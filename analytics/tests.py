@@ -400,4 +400,119 @@ class AnalyticsServicesTestCase(TestCase):
         # Verificar que esté ordenado descendentemente
         self.assertGreaterEqual(top15[0][1], top15[1][1])
 
+    def test_ultima_secuencia_incluye_ultimo_sorteo(self) -> None:
+        """
+        Verifica que preparar_ultima_secuencia_lstm incluya el sorteo más reciente
+        (corrigiendo el bug de desfase temporal en inferencia).
+        """
+        from analytics.ml_services import (
+            preparar_secuencias_lstm,
+            preparar_ultima_secuencia_lstm,
+        )
+
+        fechas = pd.date_range("2026-01-01", periods=25, freq="3D")
+        df = pd.DataFrame({
+            "Fecha": fechas,
+            "Bola1": [1] * 24 + [7],
+            "Bola2": [2] * 24 + [14],
+            "Bola3": [3] * 24 + [21],
+            "Bola4": [4] * 24 + [28],
+            "Bola5": [5] * 24 + [35],
+            "Bola6": [6] * 24 + [42],
+        })
+        cols = ["Bola1", "Bola2", "Bola3", "Bola4", "Bola5", "Bola6"]
+        x_seq, _ = preparar_secuencias_lstm(df, cols, max_numero=49, ventana=10, enriquecido=True, cant_bolas=6)
+        ultima = preparar_ultima_secuencia_lstm(df, cols, max_numero=49, ventana=10, enriquecido=True, cant_bolas=6)
+
+        self.assertIsNotNone(ultima)
+        self.assertEqual(ultima.shape, (1, 10, 49 * 4 + 4))
+        # El último paso temporal de `ultima` debe reflejar el sorteo final (bolas 7,14,21,28,35,42)
+        ult_multihot = ultima[0, -1, :49]
+        self.assertEqual(float(ult_multihot[6]), 1.0)   # bola 7
+        self.assertEqual(float(ult_multihot[41]), 1.0)  # bola 42
+        self.assertEqual(float(ult_multihot[0]), 0.0)   # bola 1 no salió en el último sorteo
+        # Mientras que x_seq[-1, -1, :49] correspondía al penúltimo sorteo (bola 1 sí salió)
+        self.assertEqual(float(x_seq[-1, -1, 0]), 1.0)
+
+    def test_modelos_bayesiano_y_markov_pmi(self) -> None:
+        """
+        Verifica el cálculo del modelo bayesiano con decaimiento exponencial y
+        la matriz de transición bola-a-bola + PMI.
+        """
+        from analytics.ml_services import (
+            calcular_probabilidades_bayesianas,
+            calcular_score_coocurrencia_markov,
+        )
+
+        df = pd.DataFrame({
+            "Fecha": pd.date_range("2026-01-01", periods=30, freq="3D"),
+            "Bola1": [1] * 30,
+            "Bola2": [2] * 30,
+            "Bola3": [3] * 30,
+            "Bola4": [4] * 30,
+            "Bola5": [5] * 30,
+        })
+        cols = ["Bola1", "Bola2", "Bola3", "Bola4", "Bola5"]
+        bayes = calcular_probabilidades_bayesianas(df, cols, max_numero=50, cant_bolas=5)
+        self.assertEqual(len(bayes), 50)
+        self.assertGreater(bayes[1], bayes[49])
+        self.assertTrue(all(0.0 < p < 1.0 for p in bayes.values()))
+
+        trans, pmi = calcular_score_coocurrencia_markov(df, cols, max_numero=50, cant_bolas=5)
+        self.assertEqual(len(trans), 50)
+        self.assertEqual(pmi.shape, (50, 50))
+        self.assertGreater(trans[1], trans[49])
+        self.assertGreater(float(pmi[0, 1]), float(pmi[0, 48]))
+
+    def test_optimizador_combinatorio_y_especiales_por_bombo(self) -> None:
+        """
+        Verifica que el optimizador genere combinaciones válidas del tamaño exacto
+        y que los números especiales respeten estrictamente el bombo de cada sorteo.
+        """
+        from analytics.ml_services import (
+            ResultadoAnalisis,
+            _generar_especiales_sugeridos,
+            optimizar_combinacion,
+        )
+
+        scores = {i: i / 49.0 for i in range(1, 50)}
+        combo = optimizar_combinacion(scores, list(range(1, 50)), cant_bolas=6, seed=123)
+        self.assertEqual(len(combo), 6)
+        self.assertEqual(len(set(combo)), 6)
+        self.assertEqual(combo, sorted(combo))
+        self.assertTrue(all(1 <= b <= 49 for b in combo))
+
+        # Verificar Primitiva: Complementario en 1..49 (sin colisionar con bolas) y Reintegro en 0..9
+        res = ResultadoAnalisis("primitiva")
+        hoy_ts = pd.Timestamp("2026-06-01")
+        res.especiales_resumen = {
+            "Complementario": {n: (10, hoy_ts) for n in range(1, 50)},
+            "Reintegro": {n: (20, hoy_ts) for n in range(0, 10)},
+        }
+        apuestas = [
+            [1, 2, 3, 4, 5, 6],
+            [7, 8, 9, 10, 11, 12],
+            [13, 14, 15, 16, 17, 18],
+        ]
+        esp_prim = _generar_especiales_sugeridos("primitiva", res, apuestas)
+        self.assertEqual(len(esp_prim), 3)
+        for i, esp in enumerate(esp_prim):
+            self.assertEqual(len(esp), 2)
+            comp, reint = esp[0], esp[1]
+            self.assertTrue(1 <= comp <= 49)
+            self.assertNotIn(comp, apuestas[i])
+            self.assertTrue(0 <= reint <= 9)
+
+        # Verificar Euromillones: 2 estrellas distintas en 1..12
+        res_euro = ResultadoAnalisis("euromillones")
+        res_euro.especiales_resumen = {
+            "Estrella1": {n: (15, hoy_ts) for n in range(1, 13)},
+            "Estrella2": {n: (15, hoy_ts) for n in range(1, 13)},
+        }
+        esp_euro = _generar_especiales_sugeridos("euromillones", res_euro, [[1, 2, 3, 4, 5]] * 3)
+        for esp in esp_euro:
+            self.assertEqual(len(esp), 2)
+            self.assertEqual(len(set(esp)), 2)
+            self.assertTrue(all(1 <= e <= 12 for e in esp))
+
 

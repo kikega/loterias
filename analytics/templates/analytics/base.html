@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Analítica de Loterías{% endblock %}</title>
     <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
+    <script src="https://unpkg.com/htmx.org@1.9.10" crossorigin="anonymous" defer></script>
     <script>
         tailwind.config = {
             theme: {
@@ -17,63 +17,172 @@
             }
         }
     </script>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
-    <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-    <script src="https://cdn.jsdelivr.net/npm/flatpickr/dist/l10n/es.js"></script>
+    <style>
+        .htmx-indicator { display: none; }
+        .htmx-request .htmx-indicator,
+        .htmx-request.htmx-indicator { display: inline-flex; }
+        .htmx-request .htmx-hide-on-request { display: none; }
+    </style>
     {% block extra_head %}{% endblock %}
 </head>
-<body class="bg-gray-50 text-gray-800 min-h-screen">
-    <nav class="bg-primary-700 text-white shadow-lg">
+<body class="bg-gray-50 text-gray-800 min-h-screen flex flex-col">
+    {% with current_url=request.resolver_match.url_name %}
+    <nav class="bg-primary-700 text-white shadow-lg" aria-label="Navegación principal">
         <div class="max-w-7xl mx-auto px-4">
             <div class="flex items-center justify-between h-16">
-                <a href="{% url 'dashboard' %}" class="font-bold text-xl tracking-tight">
+                <a href="{% url 'dashboard' %}" class="font-bold text-xl tracking-tight shrink-0">
                     Loterías
                 </a>
-                <div class="flex items-center space-x-4">
-                    {% if user.is_authenticated %}
-                    <a href="{% url 'dashboard' %}" class="hover:bg-primary-600 px-3 py-2 rounded text-sm font-medium transition">
+
+                {% if user.is_authenticated %}
+                <!-- Navegación escritorio -->
+                <div class="hidden md:flex items-center space-x-2">
+                    <a href="{% url 'dashboard' %}"
+                       {% if current_url == 'dashboard' %}aria-current="page"{% endif %}
+                       class="px-3 py-2 rounded text-sm font-medium transition {% if current_url == 'dashboard' %}bg-primary-800 text-white shadow-inner{% else %}hover:bg-primary-600 text-primary-50{% endif %}">
                         Dashboard
                     </a>
-                    <a href="{% url 'panel_predicciones' %}" class="hover:bg-primary-600 px-3 py-2 rounded text-sm font-medium transition">
+                    <a href="{% url 'panel_predicciones' %}"
+                       {% if current_url == 'panel_predicciones' %}aria-current="page"{% endif %}
+                       class="px-3 py-2 rounded text-sm font-medium transition {% if current_url == 'panel_predicciones' %}bg-primary-800 text-white shadow-inner{% else %}hover:bg-primary-600 text-primary-50{% endif %}">
                         Predicciones
                     </a>
-                    <a href="{% url 'insertar_sorteo' %}" class="hover:bg-primary-600 px-3 py-2 rounded text-sm font-medium transition">
+                    <a href="{% url 'insertar_sorteo' %}"
+                       {% if current_url == 'insertar_sorteo' %}aria-current="page"{% endif %}
+                       class="px-3 py-2 rounded text-sm font-medium transition {% if current_url == 'insertar_sorteo' %}bg-primary-800 text-white shadow-inner{% else %}hover:bg-primary-600 text-primary-50{% endif %}">
                         + Nuevo Sorteo
                     </a>
-                    <span class="text-primary-200 text-sm hidden sm:inline">|</span>
-                    <span class="text-primary-100 text-sm font-semibold hidden sm:inline">Hola, {{ user.username }}</span>
-                    <form method="post" action="{% url 'logout' %}" class="inline">
+                    <span class="text-primary-300 text-sm px-1" aria-hidden="true">|</span>
+                    <span class="text-primary-100 text-sm font-semibold px-1">Hola, {{ user.username }}</span>
+                    <form method="post" action="{% url 'logout' %}" class="inline ml-2">
                         {% csrf_token %}
                         <button type="submit" class="bg-red-600 hover:bg-red-700 px-3 py-2 rounded text-sm font-medium transition shadow-md text-white cursor-pointer">
                             Cerrar Sesión
                         </button>
                     </form>
-                    {% endif %}
                 </div>
+
+                <!-- Botón menú móvil -->
+                <button type="button"
+                        id="mobile-menu-btn"
+                        aria-expanded="false"
+                        aria-controls="mobile-nav"
+                        aria-label="Abrir menú de navegación"
+                        class="md:hidden inline-flex items-center justify-center p-2 rounded-lg text-primary-100 hover:bg-primary-600 hover:text-white focus:outline-none focus:ring-2 focus:ring-white">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+                    </svg>
+                </button>
+                {% endif %}
             </div>
         </div>
-    </nav>
 
-    <main class="max-w-7xl mx-auto px-4 py-6">
+        {% if user.is_authenticated %}
+        <!-- Menú desplegable móvil -->
+        <div id="mobile-nav" class="hidden md:hidden border-t border-primary-600 bg-primary-800 px-4 pt-2 pb-4 space-y-1">
+            <a href="{% url 'dashboard' %}"
+               {% if current_url == 'dashboard' %}aria-current="page"{% endif %}
+               class="block px-3 py-2 rounded text-sm font-medium {% if current_url == 'dashboard' %}bg-primary-900 text-white{% else %}text-primary-100 hover:bg-primary-700{% endif %}">
+                Dashboard
+            </a>
+            <a href="{% url 'panel_predicciones' %}"
+               {% if current_url == 'panel_predicciones' %}aria-current="page"{% endif %}
+               class="block px-3 py-2 rounded text-sm font-medium {% if current_url == 'panel_predicciones' %}bg-primary-900 text-white{% else %}text-primary-100 hover:bg-primary-700{% endif %}">
+                Predicciones
+            </a>
+            <a href="{% url 'insertar_sorteo' %}"
+               {% if current_url == 'insertar_sorteo' %}aria-current="page"{% endif %}
+               class="block px-3 py-2 rounded text-sm font-medium {% if current_url == 'insertar_sorteo' %}bg-primary-900 text-white{% else %}text-primary-100 hover:bg-primary-700{% endif %}">
+                + Nuevo Sorteo
+            </a>
+            <div class="pt-3 mt-2 border-t border-primary-700 flex items-center justify-between px-3">
+                <span class="text-primary-100 text-sm font-semibold">Hola, {{ user.username }}</span>
+                <form method="post" action="{% url 'logout' %}">
+                    {% csrf_token %}
+                    <button type="submit" class="bg-red-600 hover:bg-red-700 px-3 py-1.5 rounded text-xs font-medium transition text-white cursor-pointer">
+                        Cerrar Sesión
+                    </button>
+                </form>
+            </div>
+        </div>
+        {% endif %}
+    </nav>
+    {% endwith %}
+
+    <main class="flex-1 w-full max-w-7xl mx-auto px-4 py-6">
+        {% if messages %}
+        <div class="space-y-2 mb-6">
+            {% for message in messages %}
+            <div role="{% if 'error' in message.tags %}alert{% else %}status{% endif %}"
+                 class="flex items-center justify-between gap-3 px-4 py-3 rounded-xl text-sm font-medium shadow-sm border
+                        {% if 'error' in message.tags %}
+                            bg-red-50 text-red-800 border-red-200
+                        {% elif 'warning' in message.tags %}
+                            bg-amber-50 text-amber-800 border-amber-200
+                        {% else %}
+                            bg-emerald-50 text-emerald-800 border-emerald-200
+                        {% endif %}">
+                <span>{{ message }}</span>
+                <button type="button" onclick="this.parentElement.remove()" aria-label="Cerrar aviso" class="text-current opacity-60 hover:opacity-100 font-bold px-1 cursor-pointer">&times;</button>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
         {% block content %}{% endblock %}
     </main>
 
-    <footer class="text-center text-gray-400 text-xs py-4 border-t">
+    <footer class="text-center text-gray-400 text-xs py-4 border-t bg-white/50">
         &copy; {% now "Y" %} — Herramienta educativa de análisis estadístico
     </footer>
 
     <script>
-        function inicializarDatepickers() {
-            if (typeof flatpickr !== "undefined") {
-                flatpickr(".datepicker-input", {
-                    dateFormat: "d/m/Y",
-                    locale: "es",
-                    allowInput: true,
+        (function() {
+            const menuBtn = document.getElementById("mobile-menu-btn");
+            const mobileNav = document.getElementById("mobile-nav");
+            if (menuBtn && mobileNav) {
+                menuBtn.addEventListener("click", function() {
+                    const isHidden = mobileNav.classList.toggle("hidden");
+                    menuBtn.setAttribute("aria-expanded", String(!isHidden));
                 });
             }
-        }
-        document.addEventListener("DOMContentLoaded", inicializarDatepickers);
-        document.body.addEventListener("htmx:afterSwap", inicializarDatepickers);
+
+            // Gestión global de respuestas HTMX (sesión expirada y errores parciales)
+            document.body.addEventListener("htmx:beforeSwap", function(evt) {
+                const xhr = evt.detail.xhr;
+                if (!xhr) return;
+
+                // Si la sesión caducó y Django redirigió al login, redirigir la página completa
+                if (xhr.responseURL && xhr.responseURL.includes("/login/")) {
+                    evt.detail.shouldSwap = false;
+                    window.location.href = xhr.responseURL;
+                    return;
+                }
+
+                // Permitir que fragmentos de error controlados (p. ej. reentrenamiento) se muestren
+                const target = evt.detail.target;
+                if (xhr.status >= 400 && target && target.id === "reentrenar-seccion") {
+                    evt.detail.shouldSwap = true;
+                    evt.detail.isError = false;
+                }
+            });
+
+            function mostrarErrorHTMX(evt) {
+                const target = evt.detail.target;
+                if (!target) return;
+                if (target.id === "dashboard-container" || target.id === "predicciones-container") {
+                    target.innerHTML =
+                        '<div role="alert" class="bg-red-50 border border-red-200 rounded-2xl p-8 text-center shadow-sm">' +
+                        '<p class="text-red-800 font-semibold mb-2">No se pudo cargar el contenido.</p>' +
+                        '<p class="text-red-600 text-sm mb-4">Se ha producido un error de conexión o del servidor.</p>' +
+                        '<button type="button" onclick="window.location.reload()" class="bg-red-600 hover:bg-red-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition cursor-pointer">Reintentar</button>' +
+                        '</div>';
+                }
+            }
+            document.body.addEventListener("htmx:responseError", mostrarErrorHTMX);
+            document.body.addEventListener("htmx:sendError", mostrarErrorHTMX);
+        })();
     </script>
+    {% block extra_scripts %}{% endblock %}
 </body>
 </html>

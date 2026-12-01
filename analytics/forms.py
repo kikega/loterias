@@ -5,6 +5,21 @@ from django import forms
 
 from .ml_services import config_por_tipo, tipos_disponibles
 
+RANGOS_SORTEO: dict[str, dict[str, Any]] = {
+    "primitiva": {
+        "max_bola": 49,
+        "especiales": {"Complementario": (1, 49), "Reintegro": (0, 9)},
+    },
+    "euromillones": {
+        "max_bola": 50,
+        "especiales": {"Estrella1": (1, 12), "Estrella2": (1, 12)},
+    },
+    "gordo": {
+        "max_bola": 54,
+        "especiales": {"Clave": (0, 9)},
+    },
+}
+
 
 class SorteoForm(forms.Form):
     """
@@ -16,8 +31,7 @@ class SorteoForm(forms.Form):
         label="Tipo de sorteo",
         widget=forms.Select(
             attrs={
-                "class": "w-full rounded border px-3 py-2",
-                "onchange": "window.location.href='?tipo=' + this.value",
+                "class": "w-full rounded border border-gray-300 px-3 py-2 bg-white text-gray-800 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500",
             }
         ),
     )
@@ -28,7 +42,7 @@ class SorteoForm(forms.Form):
         widget=forms.DateInput(
             format="%d/%m/%Y",
             attrs={
-                "class": "w-full rounded border px-3 py-2 text-gray-800 bg-white datepicker-input",
+                "class": "w-full rounded border border-gray-300 px-3 py-2 text-gray-800 bg-white datepicker-input focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500",
                 "placeholder": "dd/mm/aaaa",
                 "autocomplete": "off",
             },
@@ -50,7 +64,8 @@ class SorteoForm(forms.Form):
 
     def clean(self) -> dict[str, Any]:
         """
-        Valida que los números de bolas principales y especiales estén dentro de rangos coherentes.
+        Valida que los números de bolas principales y especiales estén dentro de rangos coherentes
+        y que las bolas principales no estén repetidas.
 
         Returns:
             dict[str, Any]: Diccionario con los datos saneados y validados.
@@ -61,6 +76,7 @@ class SorteoForm(forms.Form):
             cfg = config_por_tipo(tipo)
             num_bolas = len(cfg["numeros"])
             num_especiales = len(cfg["numeros_especiales"])
+            bolas_vistas: dict[int, str] = {}
             for i in range(1, num_bolas + 1):
                 field_name = f"bola_{i}"
                 val = self.cleaned_data.get(field_name)
@@ -69,6 +85,13 @@ class SorteoForm(forms.Form):
                         field_name,
                         f"La bola {i} debe ser un número >= 1.",
                     )
+                elif val in bolas_vistas:
+                    self.add_error(
+                        field_name,
+                        f"El número {val} está repetido.",
+                    )
+                else:
+                    bolas_vistas[val] = field_name
             for i in range(1, num_especiales + 1):
                 field_name = f"especial_{i}"
                 val = self.cleaned_data.get(field_name)
@@ -92,16 +115,22 @@ def construir_formulario_sorteo(tipo: str) -> type[forms.Form]:
         type[forms.Form]: Clase del formulario adaptada dinámicamente con los campos correspondientes.
     """
     cfg = config_por_tipo(tipo)
+    rango = RANGOS_SORTEO.get(tipo, {})
+    max_bola = rango.get("max_bola")
+    rangos_especiales = rango.get("especiales", {})
+
     num_bolas = len(cfg["numeros"])
     num_especiales = len(cfg["numeros_especiales"])
     base_fields: dict[str, forms.Field] = {
         f"bola_{i}": forms.IntegerField(
             label=f"Bola {i}",
             min_value=1,
+            max_value=max_bola,
             widget=forms.NumberInput(
                 attrs={
-                    "class": "w-full rounded border px-3 py-2 text-center",
+                    "class": "w-full rounded border border-gray-300 px-3 py-2 text-center focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500",
                     "placeholder": f"Bola {i}",
+                    "inputmode": "numeric",
                 }
             ),
         )
@@ -109,17 +138,17 @@ def construir_formulario_sorteo(tipo: str) -> type[forms.Form]:
     }
     for i in range(1, num_especiales + 1):
         label = cfg["numeros_especiales"][i - 1]
+        min_esp, max_esp = rangos_especiales.get(label, (0, None))
         base_fields[f"especial_{i}"] = forms.IntegerField(
             label=label,
-            min_value=0,
-            required=any(
-                cfg["numeros_especiales"][i - 1] != "Clave"
-                for _ in [1]
-            ),
+            min_value=min_esp,
+            max_value=max_esp,
+            required=True,
             widget=forms.NumberInput(
                 attrs={
-                    "class": "w-full rounded border px-3 py-2 text-center",
+                    "class": "w-full rounded border border-gray-300 px-3 py-2 text-center focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500",
                     "placeholder": label,
+                    "inputmode": "numeric",
                 }
             ),
         )

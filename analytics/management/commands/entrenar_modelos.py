@@ -45,11 +45,20 @@ class Command(BaseCommand):
             tipos = tipos_disponibles()
 
         for t in tipos:
-            self.stdout.write(f"\nEntrenando modelo LSTM para: {t.upper()}...")
+            self.stdout.write(f"\nEntrenando modelo neuronal temporal (TCN+BiGRU+Atención) para: {t.upper()}...")
             try:
-                ejecutar_analisis(t, entrenar=True)
+                resultado = ejecutar_analisis(t, entrenar=True)
+                metricas = getattr(resultado, "metricas_modelo", {})
+                resumen = ""
+                if metricas:
+                    resumen = (
+                        f" | BCE={metricas.get('val_bce', 0):.4f} (base={metricas.get('baseline_bce', 0):.4f})"
+                        f" | Brier={metricas.get('val_brier', 0):.4f} (base={metricas.get('baseline_brier', 0):.4f})"
+                        f" | ECE={metricas.get('val_ece', 0):.4f}"
+                        f" | Hit@k={metricas.get('hit_at_k', 0):.3f} (rand={metricas.get('rand_hit_at_k', 0):.3f})"
+                    )
                 self.stdout.write(
-                    self.style.SUCCESS(f"Modelo para '{t}' entrenado y guardado correctamente.")
+                    self.style.SUCCESS(f"Modelo para '{t}' entrenado y guardado correctamente.{resumen}")
                 )
             except Exception as e:
                 self.stdout.write(self.style.ERROR(f"Error al entrenar el modelo '{t}': {e}"))

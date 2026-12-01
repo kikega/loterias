@@ -4,8 +4,10 @@ import logging
 from typing import Any, Optional
 
 import pandas as pd
+from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
+from django.db import IntegrityError
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -174,6 +176,7 @@ def dashboard_content(request: HttpRequest) -> HttpResponse:
             getattr(resultado, "frecuencias_especiales", pd.DataFrame())
         ),
         "ultimos_sorteos": ultimos_sorteos,
+        "tiene_especiales": any(bool(s.especiales) for s in ultimos_sorteos),
     }
     return render(request, "analytics/dashboard_content.html", ctx)
 
@@ -234,13 +237,24 @@ def insertar_sorteo(request: HttpRequest) -> HttpResponse:
                 if num_especiales > 0
                 else None
             )
-            Sorteo.objects.create(
-                tipo_sorteo=tipo,
-                fecha=data["fecha"],
-                bolas=bolas,
-                especiales=especiales,
-            )
-            return redirect(f"/?tipo={tipo}")
+            try:
+                Sorteo.objects.create(
+                    tipo_sorteo=tipo,
+                    fecha=data["fecha"],
+                    bolas=bolas,
+                    especiales=especiales,
+                )
+            except IntegrityError:
+                form.add_error(
+                    "fecha",
+                    f"Ya existe un sorteo de {tipo.capitalize()} registrado para la fecha {data['fecha'].strftime('%d/%m/%Y')}.",
+                )
+            else:
+                messages.success(
+                    request,
+                    f"Sorteo de {tipo.capitalize()} ({data['fecha'].strftime('%d/%m/%Y')}) guardado correctamente.",
+                )
+                return redirect(f"/?tipo={tipo}")
     else:
         FormClass = construir_formulario_sorteo(tipo)
         form = FormClass(initial={"tipo_sorteo": tipo})
@@ -371,6 +385,7 @@ def panel_predicciones(request: HttpRequest) -> HttpResponse:
         "tipo_activo": tipo,
         "anio": anio,
         "semana": semana,
+        "es_semana_actual": (anio, semana) == (hoy.isocalendar()[0], hoy.isocalendar()[1]),
         "fecha_inicio": d_ref,
         "fecha_fin": d_end,
         "rango_semana": rango_semana,
@@ -439,13 +454,22 @@ def predicciones_content(
         tipo_sorteo=tipo, fecha__range=(lunes_semana, domingo_semana)
     ).order_by("fecha")
 
-    # Extraer aciertos totales de la semana
+    # Extraer aciertos totales de la semana y formatear fechas para la plantilla
     bolas_acertadas_totales = set()
     especiales_acertados_totales = set()
-    for c in combinaciones:
-        for fecha_sorteo, aciertos_info in c.aciertos_por_sorteo.items():
+    combinaciones_list = list(combinaciones)
+    for c in combinaciones_list:
+        aciertos_lista = []
+        for fecha_sorteo, aciertos_info in sorted(c.aciertos_por_sorteo.items()):
             bolas_acertadas_totales.update(aciertos_info.get("bolas_acertadas", []))
             especiales_acertados_totales.update(aciertos_info.get("especiales_acertados", []))
+            try:
+                fecha_fmt = datetime.date.fromisoformat(fecha_sorteo).strftime("%d/%m/%Y")
+            except ValueError:
+                fecha_fmt = fecha_sorteo
+            aciertos_lista.append({"fecha": fecha_fmt, "info": aciertos_info})
+        c.aciertos_lista = aciertos_lista
+    combinaciones = combinaciones_list
 
     # Obtener rendimiento y pesos adaptativos históricos
     w_lstm, w_tendencia = obtener_pesos_adaptativos(tipo)
@@ -548,9 +572,9 @@ def reentrenar_modelo_view(request: HttpRequest) -> HttpResponse:
     except Exception as e:
         logger.error(f"Error al entrenar el modelo '{tipo}': {e}", exc_info=True)
         return HttpResponse(
-            f'<div class="bg-red-50 text-red-800 text-xs font-semibold rounded-xl p-3.5 border border-red-200 transition shadow-sm">'
-            f'✗ Error al entrenar el modelo: {str(e)}'
-            f'</div>',
+            '<div role="alert" class="bg-red-50 text-red-800 text-xs font-semibold rounded-xl p-3.5 border border-red-200 transition shadow-sm">'
+            '✗ No se pudo entrenar el modelo en este momento. Revisa los registros del servidor.'
+            '</div>',
             status=500,
         )
 

@@ -1,10 +1,10 @@
 {% if total_sorteos == 0 %}
-<div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 rounded shadow-sm">
+<div class="bg-yellow-50 border-l-4 border-yellow-400 p-4 rounded shadow-sm" role="status">
     <p class="font-medium text-yellow-800">Sin datos para {{ tipo_activo|capfirst }}</p>
     <p class="text-sm text-yellow-700">Carga sorteos desde CSV o inserta manualmente.</p>
 </div>
 {% else %}
-<div class="grid grid-cols-1 lg:grid-cols-4 gap-4 mb-8">
+<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
     <div class="bg-white rounded-xl shadow p-4 border-l-4 border-primary-500">
         <p class="text-xs text-gray-500 uppercase tracking-wide">Total sorteos</p>
         <p class="text-3xl font-bold text-primary-700">{{ total_sorteos }}</p>
@@ -12,7 +12,7 @@
     {% if indice_tendencia %}
     <div class="bg-white rounded-xl shadow p-4 border-l-4 border-amber-500">
         <p class="text-xs text-gray-500 uppercase tracking-wide">Top tendencia</p>
-        <p class="text-3xl font-bold text-amber-700">{{ indice_tendencia.0.Numero|default:"-" }}</p>
+        <p class="text-3xl font-bold text-amber-700">{{ indice_tendencia.0.Numero|default_if_none:"-" }}</p>
     </div>
     {% endif %}
     {% if lstm_top %}
@@ -21,8 +21,8 @@
         <p class="text-3xl font-bold text-emerald-700">{{ lstm_top.0.numero }}</p>
     </div>
     <div class="bg-white rounded-xl shadow p-4 border-l-4 border-violet-500">
-        <p class="text-xs text-gray-500 uppercase tracking-wide">LSTM prob</p>
-        <p class="text-3xl font-bold text-violet-700">{{ lstm_top.0.probabilidad }}</p>
+        <p class="text-xs text-gray-500 uppercase tracking-wide">LSTM prob.</p>
+        <p class="text-3xl font-bold text-violet-700">{{ lstm_top.0.pct }}%</p>
     </div>
     {% endif %}
 </div>
@@ -34,13 +34,13 @@
         <table class="w-full text-sm">
             <thead>
                 <tr class="bg-gray-100 text-gray-600 uppercase text-xs">
-                    <th class="text-left p-3">Fecha</th>
-                    <th class="text-left p-3">Tipo</th>
-                    <th class="text-left p-3">Bolas Principales</th>
-                    {% if ultimos_sorteos.0.especiales %}
-                    <th class="text-left p-3">Especiales</th>
+                    <th scope="col" class="text-left p-3">Fecha</th>
+                    <th scope="col" class="text-left p-3">Tipo</th>
+                    <th scope="col" class="text-left p-3">Bolas Principales</th>
+                    {% if tiene_especiales %}
+                    <th scope="col" class="text-left p-3">Especiales</th>
                     {% endif %}
-                    <th class="text-left p-3">Máx. aciertos semana</th>
+                    <th scope="col" class="text-left p-3">Máx. aciertos semana</th>
                 </tr>
             </thead>
             <tbody class="divide-y divide-gray-100">
@@ -63,8 +63,9 @@
                             {% endfor %}
                         </div>
                     </td>
-                    {% if sorteo.especiales %}
+                    {% if tiene_especiales %}
                     <td class="p-3">
+                        {% if sorteo.especiales %}
                         <div class="flex flex-wrap gap-2">
                             {% for esp in sorteo.especiales %}
                             <span class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-amber-100 text-amber-800 font-bold text-xs shadow-sm border border-amber-200">
@@ -72,15 +73,25 @@
                             </span>
                             {% endfor %}
                         </div>
+                        {% else %}
+                        <span class="text-gray-400 text-xs">—</span>
+                        {% endif %}
                     </td>
                     {% endif %}
                     <td class="p-3">
-                        {% if sorteo.max_aciertos %}
-                        <span class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-green-500 text-white font-bold text-xs shadow-sm">
+                        {% if sorteo.max_aciertos is None %}
+                        <span class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-gray-100 text-gray-400 font-bold text-xs"
+                              title="Sin predicción registrada para esta semana">
+                            —
+                        </span>
+                        {% elif sorteo.max_aciertos > 0 %}
+                        <span class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-green-500 text-white font-bold text-xs shadow-sm"
+                              title="{{ sorteo.max_aciertos }} aciertos en la mejor combinación">
                             {{ sorteo.max_aciertos }}
                         </span>
                         {% else %}
-                        <span class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-red-500 text-white font-bold text-xs shadow-sm">
+                        <span class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-red-500 text-white font-bold text-xs shadow-sm"
+                              title="0 aciertos en la predicción semanal">
                             0
                         </span>
                         {% endif %}
@@ -88,7 +99,7 @@
                 </tr>
                 {% empty %}
                 <tr>
-                    <td colspan="5" class="p-4 text-center text-gray-400">Sin sorteos registrados</td>
+                    <td colspan="{% if tiene_especiales %}5{% else %}4{% endif %}" class="p-4 text-center text-gray-400">Sin sorteos registrados</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -101,11 +112,11 @@
         <h2 class="text-lg font-semibold mb-3 text-gray-700">Frecuencia de Números</h2>
         <div class="overflow-x-auto max-h-80 overflow-y-auto">
             <table class="w-full text-sm">
-                <thead>
+                <thead class="sticky top-0 z-10">
                     <tr class="bg-gray-100 text-gray-600 uppercase text-xs">
-                        <th class="text-left p-2">Número</th>
-                        <th class="text-right p-2">Frecuencia</th>
-                        <th class="text-right p-2">Probabilidad</th>
+                        <th scope="col" class="text-left p-2">Número</th>
+                        <th scope="col" class="text-right p-2">Frecuencia</th>
+                        <th scope="col" class="text-right p-2">Probabilidad</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -127,12 +138,12 @@
         <h2 class="text-lg font-semibold mb-3 text-gray-700">Índice de Tendencia</h2>
         <div class="overflow-x-auto max-h-80 overflow-y-auto">
             <table class="w-full text-sm">
-                <thead>
+                <thead class="sticky top-0 z-10">
                     <tr class="bg-gray-100 text-gray-600 uppercase text-xs">
-                        <th class="text-left p-2">#</th>
-                        <th class="text-right p-2">Índice</th>
-                        <th class="text-right p-2">Urgencia</th>
-                        <th class="text-right p-2">Días</th>
+                        <th scope="col" class="text-left p-2">#</th>
+                        <th scope="col" class="text-right p-2">Índice</th>
+                        <th scope="col" class="text-right p-2">Urgencia</th>
+                        <th scope="col" class="text-right p-2">Días</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -159,10 +170,15 @@
             {% for row in lstm_top|slice:":15" %}
             <div class="flex items-center">
                 <span class="w-8 text-sm font-bold text-gray-600">{{ row.numero }}</span>
-                <div class="flex-1 bg-gray-200 rounded-full h-4 mx-2">
+                <div class="flex-1 bg-gray-200 rounded-full h-4 mx-2 overflow-hidden"
+                     role="progressbar"
+                     aria-label="Probabilidad del número {{ row.numero }}"
+                     aria-valuenow="{{ row.pct }}"
+                     aria-valuemin="0"
+                     aria-valuemax="100">
                     <div class="bg-emerald-500 h-4 rounded-full transition-all" style="width: {{ row.pct }}%"></div>
                 </div>
-                <span class="w-16 text-right text-sm text-gray-500">{{ row.probabilidad }}</span>
+                <span class="w-16 text-right text-sm text-gray-600 font-medium">{{ row.pct }}%</span>
             </div>
             {% empty %}
             <p class="text-gray-400 text-center py-4">
@@ -182,12 +198,20 @@
             </summary>
             <div class="mt-2 overflow-x-auto">
                 <table class="w-full text-xs">
-                    {% for estado, prob in info.distribucion.items %}
-                    <tr class="border-b">
-                        <td class="p-1 font-medium text-gray-600">&rarr; {{ estado }}</td>
-                        <td class="p-1 text-right font-semibold text-gray-700">{{ prob|floatformat:3 }}</td>
-                    </tr>
-                    {% endfor %}
+                    <thead>
+                        <tr class="bg-gray-50 text-gray-500 uppercase">
+                            <th scope="col" class="text-left p-1.5">Siguiente estado</th>
+                            <th scope="col" class="text-right p-1.5">Probabilidad</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for estado, prob in info.distribucion.items %}
+                        <tr class="border-b">
+                            <td class="p-1.5 font-medium text-gray-600">&rarr; {{ estado }}</td>
+                            <td class="p-1.5 text-right font-semibold text-gray-700">{{ prob|floatformat:3 }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
                 </table>
             </div>
         </details>
@@ -196,4 +220,68 @@
         {% endfor %}
     </div>
 </div>
+
+{% if combinaciones_pares or combinaciones_trios %}
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+    {% if combinaciones_pares %}
+    <div class="bg-white rounded-xl shadow p-5">
+        <h2 class="text-lg font-semibold mb-3 text-gray-700">Parejas Más Frecuentes</h2>
+        <div class="overflow-x-auto max-h-72 overflow-y-auto">
+            <table class="w-full text-sm">
+                <thead class="sticky top-0 z-10">
+                    <tr class="bg-gray-100 text-gray-600 uppercase text-xs">
+                        <th scope="col" class="text-left p-2">Pareja</th>
+                        <th scope="col" class="text-right p-2">Apariciones</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for combo, freq in combinaciones_pares %}
+                    <tr class="border-b hover:bg-gray-50">
+                        <td class="p-2">
+                            <div class="flex items-center gap-1.5">
+                                {% for num in combo %}
+                                <span class="inline-flex items-center justify-center w-7 h-7 rounded-full bg-primary-50 text-primary-800 font-bold text-xs border border-primary-100">{{ num }}</span>
+                                {% endfor %}
+                            </div>
+                        </td>
+                        <td class="p-2 text-right font-semibold text-gray-700">{{ freq }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if combinaciones_trios %}
+    <div class="bg-white rounded-xl shadow p-5">
+        <h2 class="text-lg font-semibold mb-3 text-gray-700">Tríos Más Frecuentes</h2>
+        <div class="overflow-x-auto max-h-72 overflow-y-auto">
+            <table class="w-full text-sm">
+                <thead class="sticky top-0 z-10">
+                    <tr class="bg-gray-100 text-gray-600 uppercase text-xs">
+                        <th scope="col" class="text-left p-2">Trío</th>
+                        <th scope="col" class="text-right p-2">Apariciones</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for combo, freq in combinaciones_trios %}
+                    <tr class="border-b hover:bg-gray-50">
+                        <td class="p-2">
+                            <div class="flex items-center gap-1.5">
+                                {% for num in combo %}
+                                <span class="inline-flex items-center justify-center w-7 h-7 rounded-full bg-amber-50 text-amber-800 font-bold text-xs border border-amber-200">{{ num }}</span>
+                                {% endfor %}
+                            </div>
+                        </td>
+                        <td class="p-2 text-right font-semibold text-gray-700">{{ freq }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endif %}
 {% endif %}

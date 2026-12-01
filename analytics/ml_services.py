@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
+import tempfile
+import threading
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 from typing import Optional, Any
@@ -22,6 +26,22 @@ logger = logging.getLogger(__name__)
 RUTA_JSON = Path(__file__).resolve().parent.parent / "sorteos.json"
 RUTA_MODELOS = Path(__file__).resolve().parent / "modelos_entrenados"
 RUTA_MODELOS.mkdir(parents=True, exist_ok=True)
+
+_TRAINING_LOCKS: dict[str, threading.Lock] = {}
+_TRAINING_LOCKS_GUARD = threading.Lock()
+
+
+def _obtener_lock_entrenamiento(tipo_sorteo: str) -> threading.Lock:
+    """Devuelve un lock por tipo de sorteo para evitar carreras en reentrenamientos concurrentes."""
+    with _TRAINING_LOCKS_GUARD:
+        if tipo_sorteo not in _TRAINING_LOCKS:
+            _TRAINING_LOCKS[tipo_sorteo] = threading.Lock()
+        return _TRAINING_LOCKS[tipo_sorteo]
+
+
+def _seleccionar_dispositivo() -> torch.device:
+    """Selecciona CUDA si está disponible; en caso contrario CPU."""
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # ---------------------------------------------------------------------------
 # CONFIGURACIÓN DE SORTEOS
@@ -265,8 +285,12 @@ def calcular_indice_tendencia(
     """
     df = pd.merge(df_freq, df_fechas, on="Numero")
     fecha_ref_ts = pd.to_datetime(fecha_referencia)
-    df["Dias Sin Salir"] = (fecha_ref_ts - df["Ultima Aparicion"]).dt.days
-    df["Urgencia"] = df["Dias Sin Salir"] / df["Dias Promedio"]
+    df["Dias Sin Salir"] = (fecha_ref_ts - df["Ultima Aparicion"]).dt.days.clip(lower=0)
+    df["Urgencia"] = df["Dias Sin Salir"] / df["Dias Promedio"].replace(0, np.nan)
+    df["Urgencia"] = df["Urgencia"].fillna(0.0)
+    # Tasa de riesgo acotada (estilo supervivencia exponencial): evita que un único valor
+    # atípico (p.ej. urgencia=6.0) aplaste la escala del resto de números al normalizar.
+    urgencia_acotada = 1.0 - np.exp(-df["Urgencia"].clip(lower=0.0))
     rango = df["Frecuencia"].max() - df["Frecuencia"].min()
     df["Freq Norm"] = (
         (df["Frecuencia"] - df["Frecuencia"].min()) / rango
@@ -274,7 +298,7 @@ def calcular_indice_tendencia(
         else 0.5
     )
     df["Indice"] = (
-        df["Urgencia"] * peso_urgencia + df["Freq Norm"] * peso_frecuencia
+        urgencia_acotada * peso_urgencia + df["Freq Norm"] * peso_frecuencia
     )
     df.sort_values("Indice", ascending=False, inplace=True)
     df.reset_index(drop=True, inplace=True)
@@ -423,21 +447,142 @@ class MarkovLoteria:
 
 
 # ---------------------------------------------------------------------------
-# DEEP LEARNING: LSTM
+# MODELOS ESTADÍSTICOS COMPLEMENTARIOS (BAYESIANO Y MARKOV/PMI POR BOLA)
 # ---------------------------------------------------------------------------
+
+
+def calcular_probabilidades_bayesianas(
+    df: pd.DataFrame,
+    columnas: list[str],
+    max_numero: int,
+    cant_bolas: int,
+    decay: float = 0.997,
+    prior_strength: float = 25.0,
+) -> dict[int, float]:
+    """
+    Estima probabilidades posteriores mediante un modelo Beta-Binomial / Dirichlet
+    con decaimiento exponencial temporal. Combina un prior uniforme (k/N) con
+    conteos históricos ponderados por recencia para evitar sobreajuste.
+
+    Args:
+        df (pd.DataFrame): Historial ordenado cronológicamente.
+        columnas (list[str]): Columnas de bolas principales.
+        max_numero (int): Número máximo del bombo.
+        cant_bolas (int): Cantidad de bolas extraídas por sorteo.
+        decay (float): Factor de decaimiento por sorteo (p.ej. 0.997 -> vida media ~230 sorteos).
+        prior_strength (float): Fuerza del prior uniforme (pseudoconteos).
+
+    Returns:
+        dict[int, float]: Mapa {numero: probabilidad posterior calibrada}.
+    """
+    p0 = cant_bolas / float(max_numero)
+    if df.empty:
+        return {i: p0 for i in range(1, max_numero + 1)}
+
+    arr = df[columnas].fillna(0).values.astype(int)
+    n_rows = len(arr)
+    pesos = decay ** np.arange(n_rows - 1, -1, -1, dtype=np.float64)
+    peso_total = float(pesos.sum())
+
+    conteos = np.zeros(max_numero, dtype=np.float64)
+    for col_idx in range(arr.shape[1]):
+        vals = arr[:, col_idx]
+        mask = (vals >= 1) & (vals <= max_numero)
+        np.add.at(conteos, vals[mask] - 1, pesos[mask])
+
+    alpha_prior = prior_strength * p0
+    probs = (alpha_prior + conteos) / (prior_strength + peso_total)
+    return {i + 1: float(probs[i]) for i in range(max_numero)}
+
+
+def calcular_score_coocurrencia_markov(
+    df: pd.DataFrame,
+    columnas: list[str],
+    max_numero: int,
+    cant_bolas: int,
+    shrinkage: float = 30.0,
+) -> tuple[dict[int, float], np.ndarray]:
+    """
+    Construye dos estructuras de afinidad entre bolas individuales:
+    1. Matriz de transición de Markov de 1er orden bola-a-bola P(j en t+1 | i en t)
+       con contracción bayesiana (shrinkage) hacia la probabilidad uniforme k/N.
+    2. Matriz simétrica de Información Mutua Puntual (PMI) de coocurrencia en un mismo sorteo.
+
+    Args:
+        df (pd.DataFrame): Historial ordenado cronológicamente.
+        columnas (list[str]): Columnas de bolas principales.
+        max_numero (int): Número máximo del bombo.
+        cant_bolas (int): Cantidad de bolas extraídas por sorteo.
+        shrinkage (float): Pseudoconteos de regularización hacia el prior uniforme.
+
+    Returns:
+        tuple[dict[int, float], np.ndarray]:
+            - Probabilidad condicional de cada bola dado el último sorteo registrado.
+            - Matriz PMI (max_numero x max_numero) de afinidad intra-sorteo.
+    """
+    p0 = cant_bolas / float(max_numero)
+    pmi_zero = np.zeros((max_numero, max_numero), dtype=np.float32)
+    if df.empty or len(df) < 5:
+        return {i: p0 for i in range(1, max_numero + 1)}, pmi_zero
+
+    arr = df[columnas].fillna(0).values.astype(int)
+    n_rows = len(arr)
+    multihot = np.zeros((n_rows, max_numero), dtype=np.float32)
+    for col_idx in range(arr.shape[1]):
+        vals = arr[:, col_idx]
+        mask = (vals >= 1) & (vals <= max_numero)
+        multihot[np.nonzero(mask)[0], vals[mask] - 1] = 1.0
+
+    # 1. Transición bola-a-bola: T[i, j] = veces que j sale en t+1 tras salir i en t
+    trans_counts = multihot[:-1].T @ multihot[1:]  # (N, N)
+    row_counts = multihot[:-1].sum(axis=0, keepdims=True).T  # (N, 1)
+    trans_probs = (trans_counts + shrinkage * p0) / (row_counts + shrinkage)
+
+    # Condicionar sobre las bolas del último sorteo real
+    ult_vec = multihot[-1]
+    n_ult = float(ult_vec.sum())
+    if n_ult > 0:
+        cond_probs = (ult_vec @ trans_probs) / n_ult
+    else:
+        cond_probs = np.full(max_numero, p0, dtype=np.float64)
+
+    # 2. Matriz PMI intra-sorteo con suavizado
+    cooc = multihot.T @ multihot  # (N, N)
+    np.fill_diagonal(cooc, 0.0)
+    marg = multihot.sum(axis=0)  # (N,)
+    p_marg = (marg + 1.0) / (n_rows + 2.0)
+    p_pair = (cooc + 0.5) / (n_rows + 1.0)
+    expected = np.outer(p_marg, p_marg)
+    pmi = np.log(np.clip(p_pair / np.clip(expected, 1e-9, None), 1e-6, None)).astype(np.float32)
+    np.fill_diagonal(pmi, 0.0)
+
+    scores = {i + 1: float(cond_probs[i]) for i in range(max_numero)}
+    return scores, pmi
+
+
+# ---------------------------------------------------------------------------
+# DEEP LEARNING: ARQUITECTURA TEMPORAL HÍBRIDA (TCN + BiGRU + ATENCIÓN)
+# ---------------------------------------------------------------------------
+
+VENTANA_TEMPORAL_DEFAULT = 15
+NUM_CANALES_BOLA = 4  # multihot, recencia log-gap, EMA corta, EMA larga
+NUM_FEATURES_CALENDARIO = 4  # sin/cos día semana, sin/cos mes
 
 
 class HiperparametrosLSTM:
     """
-    Clase contenedora de los hiperparámetros de entrenamiento del modelo neuronal LSTM.
+    Clase contenedora de los hiperparámetros de entrenamiento del modelo neuronal temporal.
     """
 
     def __init__(
         self,
-        epochs: int = 35,
+        epochs: int = 45,
         batch_size: int = 32,
-        lr: float = 0.002,
-        patience: int = 7,
+        lr: float = 0.001,
+        patience: int = 9,
+        weight_decay: float = 0.02,
+        label_smoothing: float = 0.005,
+        ventana: int = VENTANA_TEMPORAL_DEFAULT,
     ) -> None:
         """
         Inicializa los hiperparámetros del optimizador y del ciclo de entrenamiento.
@@ -447,134 +592,413 @@ class HiperparametrosLSTM:
             batch_size (int, opcional): Tamaño de lote.
             lr (float, opcional): Tasa de aprendizaje inicial.
             patience (int, opcional): Épocas de espera para parada temprana (early stopping).
+            weight_decay (float, opcional): Regularización L2 desacoplada para AdamW.
+            label_smoothing (float, opcional): Suavizado de etiquetas centrado en el prior k/N.
+            ventana (int, opcional): Longitud de la ventana temporal de entrada.
         """
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
         self.patience = patience
+        self.weight_decay = weight_decay
+        self.label_smoothing = label_smoothing
+        self.ventana = ventana
 
 
 class LSTMLoteria(nn.Module):
     """
-    Red Neuronal Recurrente bidireccional basada en LSTM con mecanismo de atención
-    temporal y capas normalizadas para predecir probabilidades multietiqueta de números.
+    Red Neuronal Temporal Híbrida que combina:
+    - Proyección de características multi-canal con normalización y dropout.
+    - Bloque Convolucional Temporal Multi-Escala (TCN kernels 3 y 5) con conexión residual.
+    - GRU Bidireccional compacta (menor sobreajuste que LSTM pesada en series cortas).
+    - Atención temporal escalada + fusión residual del último paso temporal.
+    - Inicialización de sesgo en log-odds del prior (k/N) y temperatura calibrable.
     """
 
     def __init__(
         self,
         input_size: int,
-        hidden_size: int = 128,
+        hidden_size: int = 64,
         num_capas: int = 2,
-        dropout: float = 0.2,
+        dropout: float = 0.3,
+        in_features: Optional[int] = None,
+        cant_bolas: int = 6,
     ) -> None:
         """
-        Inicializa las capas LSTM bidireccionales, atención temporal y lineales.
+        Inicializa las capas de la red temporal híbrida.
 
         Args:
-            input_size (int): Rango máximo de números posibles en el sorteo.
+            input_size (int): Rango máximo de números posibles en el sorteo (dimensión de salida).
             hidden_size (int, opcional): Neuronas en las capas ocultas recurrentes.
-            num_capas (int, opcional): Capas LSTM apiladas.
+            num_capas (int, opcional): Capas GRU apiladas.
             dropout (float, opcional): Coeficiente de regularización dropout.
+            in_features (int, opcional): Dimensión de entrada por paso temporal (por defecto input_size).
+            cant_bolas (int, opcional): Bolas por sorteo para inicializar el sesgo en el prior exacto.
         """
         super().__init__()
         self.input_size = input_size
+        self.in_features = in_features if in_features is not None else input_size
         self.hidden_size = hidden_size
-        self.lstm = nn.LSTM(
-            input_size=input_size,
+        self.num_capas = num_capas
+        self.dropout_rate = dropout
+        self.cant_bolas = cant_bolas
+
+        d_model = max(32, hidden_size)
+        half_d = d_model // 2
+        other_d = d_model - half_d
+
+        # Proyección de entrada
+        self.input_proj = nn.Linear(self.in_features, d_model)
+        self.input_ln = nn.LayerNorm(d_model)
+        self.input_drop = nn.Dropout(dropout * 0.5)
+
+        # Bloque convolucional temporal multi-escala (TCN ligero)
+        self.conv3 = nn.Conv1d(d_model, half_d, kernel_size=3, padding=1)
+        self.conv5 = nn.Conv1d(d_model, other_d, kernel_size=5, padding=2)
+        self.conv_ln = nn.LayerNorm(d_model)
+
+        # Bloque recurrente bidireccional (BiGRU)
+        self.gru = nn.GRU(
+            input_size=d_model,
             hidden_size=hidden_size,
             num_layers=num_capas,
             batch_first=True,
             bidirectional=True,
             dropout=dropout if num_capas > 1 else 0.0,
         )
-        self.attn = nn.Linear(hidden_size * 2, 1)
+
+        # Atención temporal escalada
+        self.attn_proj = nn.Sequential(
+            nn.Linear(hidden_size * 2, hidden_size),
+            nn.Tanh(),
+            nn.Linear(hidden_size, 1),
+        )
+
+        # Cabeza clasificadora con LayerNorm y GELU
         self.fc_hidden = nn.Linear(hidden_size * 2, hidden_size)
         self.ln = nn.LayerNorm(hidden_size)
         self.act = nn.GELU()
         self.dropout = nn.Dropout(dropout)
         self.fc_output = nn.Linear(hidden_size, input_size)
 
+        # Buffer de temperatura para calibración post-hoc en validación
+        self.register_buffer("temperature", torch.tensor(1.0, dtype=torch.float32))
+
+        # Inicializar sesgo de salida con los log-odds del prior teórico k/N
+        p0 = min(max(cant_bolas / float(max(input_size, 2)), 1e-4), 1.0 - 1e-4)
+        prior_logit = math.log(p0 / (1.0 - p0))
+        nn.init.constant_(self.fc_output.bias, prior_logit)
+
     def forward(self, x_input: torch.Tensor) -> torch.Tensor:
         """
-        Ejecuta la propagación hacia adelante (forward pass) retornando logits no acotados.
-        Diseñado para entrenamiento numéricamente estable con BCEWithLogitsLoss.
+        Ejecuta la propagación hacia adelante retornando logits no acotados.
 
         Args:
-            x_input (torch.Tensor): Tensores de entrada (Lote, Ventana, Números).
+            x_input (torch.Tensor): Tensores de entrada (Lote, Ventana, in_features).
 
         Returns:
-            torch.Tensor: Logits de salida para cada número.
+            torch.Tensor: Logits de salida para cada número (Lote, input_size).
         """
-        lstm_out, _ = self.lstm(x_input)
-        attn_weights = torch.softmax(self.attn(lstm_out), dim=1)
-        context = torch.sum(attn_weights * lstm_out, dim=1)
-        hidden = self.act(self.ln(self.fc_hidden(context)))
+        h = self.act(self.input_ln(self.input_proj(x_input)))
+        h = self.input_drop(h)
+
+        # Rama convolucional multi-escala con conexión residual
+        h_t = h.transpose(1, 2)  # (B, d_model, T)
+        c3 = self.conv3(h_t)
+        c5 = self.conv5(h_t)
+        conv_out = torch.cat([c3, c5], dim=1).transpose(1, 2)  # (B, T, d_model)
+        h = self.act(self.conv_ln(h + conv_out))
+
+        # Rama recurrente BiGRU
+        rnn_out, _ = self.gru(h)  # (B, T, hidden*2)
+
+        # Atención temporal + residuo del último paso
+        attn_weights = torch.softmax(self.attn_proj(rnn_out), dim=1)
+        context = torch.sum(attn_weights * rnn_out, dim=1)
+        fused = 0.7 * context + 0.3 * rnn_out[:, -1, :]
+
+        hidden = self.act(self.ln(self.fc_hidden(fused)))
         hidden = self.dropout(hidden)
         return self.fc_output(hidden)
 
     def predecir_probabilidades(self, x_input: torch.Tensor) -> torch.Tensor:
         """
-        Calcula las probabilidades calibradas en el rango [0, 1] aplicando sigmoid sobre los logits.
+        Calcula probabilidades calibradas en [0, 1] aplicando temperature scaling + sigmoid.
 
         Args:
             x_input (torch.Tensor): Tensores de entrada.
 
         Returns:
-            torch.Tensor: Probabilidades estimadas para cada número en [0, 1].
+            torch.Tensor: Probabilidades calibradas para cada número en [0, 1].
         """
         logits = self.forward(x_input)
-        return torch.sigmoid(logits)
+        temp = torch.clamp(self.temperature, min=0.25, max=10.0)
+        return torch.sigmoid(logits / temp)
+
+
+def construir_features_temporales(
+    df: pd.DataFrame,
+    columnas: list[str],
+    max_numero: int,
+    cant_bolas: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Construye de forma estrictamente causal (sin fuga de datos futuros) una representación
+    enriquecida multi-canal para cada sorteo t:
+    1. Multi-hot del sorteo t (N canales)
+    2. Recencia normalizada log(1 + sorteos_sin_salir) (N canales)
+    3. EMA de corto plazo estandarizada (alpha=0.15, N canales)
+    4. EMA de medio plazo estandarizada (alpha=0.03, N canales)
+    5. Características cíclicas de calendario: sin/cos día de semana y mes (4 canales)
+
+    Args:
+        df (pd.DataFrame): Historial ordenado cronológicamente.
+        columnas (list[str]): Columnas de bolas principales.
+        max_numero (int): Número máximo en el bombo.
+        cant_bolas (int, opcional): Número de bolas por sorteo.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]:
+            - features: array float32 de forma (n_rows, 4 * max_numero + 4)
+            - multihot: array float32 de forma (n_rows, max_numero)
+    """
+    n_rows = len(df)
+    if n_rows == 0:
+        return (
+            np.zeros((0, NUM_CANALES_BOLA * max_numero + NUM_FEATURES_CALENDARIO), dtype=np.float32),
+            np.zeros((0, max_numero), dtype=np.float32),
+        )
+
+    arr = df[columnas].fillna(0).values.astype(int)
+    k = cant_bolas if cant_bolas is not None else len(columnas)
+    p0 = min(max(k / float(max(max_numero, 2)), 1e-4), 1.0 - 1e-4)
+    std_p0 = math.sqrt(p0 * (1.0 - p0))
+
+    multihot = np.zeros((n_rows, max_numero), dtype=np.float32)
+    for col_idx in range(arr.shape[1]):
+        vals = arr[:, col_idx]
+        mask = (vals >= 1) & (vals <= max_numero)
+        multihot[np.nonzero(mask)[0], vals[mask] - 1] = 1.0
+
+    # Canales causales acumulados paso a paso
+    recency = np.zeros((n_rows, max_numero), dtype=np.float32)
+    ema_short = np.zeros((n_rows, max_numero), dtype=np.float32)
+    ema_long = np.zeros((n_rows, max_numero), dtype=np.float32)
+
+    gap = np.full(max_numero, float(max_numero) / max(k, 1), dtype=np.float32)
+    s_ema = np.full(max_numero, p0, dtype=np.float32)
+    l_ema = np.full(max_numero, p0, dtype=np.float32)
+    log_scale = math.log1p(2.0 * max_numero)
+    alpha_s = 0.15
+    alpha_l = 0.03
+
+    for t in range(n_rows):
+        row = multihot[t]
+        gap = np.where(row > 0.5, 0.0, gap + 1.0)
+        s_ema = (1.0 - alpha_s) * s_ema + alpha_s * row
+        l_ema = (1.0 - alpha_l) * l_ema + alpha_l * row
+
+        recency[t] = np.log1p(gap) / log_scale
+        ema_short[t] = np.clip((s_ema - p0) / std_p0, -3.0, 3.0)
+        ema_long[t] = np.clip((l_ema - p0) / std_p0, -3.0, 3.0)
+
+    # Características cíclicas de calendario
+    cal = np.zeros((n_rows, NUM_FEATURES_CALENDARIO), dtype=np.float32)
+    if "Fecha" in df.columns:
+        fechas = pd.to_datetime(df["Fecha"], errors="coerce")
+        dow = fechas.dt.dayofweek.fillna(0).to_numpy(dtype=np.float32)
+        mes = (fechas.dt.month.fillna(1).to_numpy(dtype=np.float32) - 1.0)
+        cal[:, 0] = np.sin(2.0 * np.pi * dow / 7.0)
+        cal[:, 1] = np.cos(2.0 * np.pi * dow / 7.0)
+        cal[:, 2] = np.sin(2.0 * np.pi * mes / 12.0)
+        cal[:, 3] = np.cos(2.0 * np.pi * mes / 12.0)
+
+    features = np.concatenate([multihot, recency, ema_short, ema_long, cal], axis=1)
+    return features.astype(np.float32), multihot
 
 
 def preparar_secuencias_lstm(
     df: pd.DataFrame,
     columnas: list[str],
     max_numero: int,
-    ventana: int = 10,
+    ventana: int = VENTANA_TEMPORAL_DEFAULT,
+    enriquecido: bool = True,
+    cant_bolas: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Transforma la serie temporal de sorteos en un conjunto supervisado de tensores de PyTorch.
-    Representa cada sorteo mediante vectores de tipo one-hot multi-hot.
-    Optimizado mediante vectorización completa en NumPy.
+    Cuando `enriquecido=True`, utiliza características temporales multi-canal causales.
 
     Args:
         df (pd.DataFrame): Historial del sorteo.
         columnas (list[str]): Nombres de las columnas con las bolas principales.
         max_numero (int): Número máximo en el bombo de sorteos.
-        ventana (int, opcional): Longitud de la ventana temporal de entrada (pasos anteriores).
+        ventana (int, opcional): Longitud de la ventana temporal de entrada.
+        enriquecido (bool, opcional): Si True, usa features multi-canal; si False, solo multi-hot.
+        cant_bolas (int, opcional): Bolas por sorteo.
 
     Returns:
-        tuple[torch.Tensor, torch.Tensor]: Tupla de tensores (Entradas, Salidas deseadas).
+        tuple[torch.Tensor, torch.Tensor]: Tupla de tensores (Entradas, Salidas objetivo).
     """
-    if df.empty:
-        return (
-            torch.empty(0, ventana, max_numero, dtype=torch.float32),
-            torch.empty(0, max_numero, dtype=torch.float32),
-        )
-    arr = df[columnas].fillna(0).values.astype(int)
-    n_rows = len(arr)
-    vectores = np.zeros((n_rows, max_numero), dtype=np.float32)
-    for i in range(n_rows):
-        row = arr[i]
-        valid_mask = (row >= 1) & (row <= max_numero)
-        vectores[i, row[valid_mask] - 1] = 1.0
-
-    x_list: list[np.ndarray] = []
-    y_list: list[np.ndarray] = []
-    for i in range(ventana, n_rows):
-        x_list.append(vectores[i - ventana : i])
-        y_list.append(vectores[i])
-    if not x_list:
-        return (
-            torch.empty(0, ventana, max_numero, dtype=torch.float32),
-            torch.empty(0, max_numero, dtype=torch.float32),
-        )
-    x_arr = np.stack(x_list)
-    y_arr = np.stack(y_list)
-    return (
-        torch.tensor(x_arr, dtype=torch.float32),
-        torch.tensor(y_arr, dtype=torch.float32),
+    feat_dim = (
+        NUM_CANALES_BOLA * max_numero + NUM_FEATURES_CALENDARIO
+        if enriquecido
+        else max_numero
     )
+    if df.empty or len(df) <= ventana:
+        return (
+            torch.empty(0, ventana, feat_dim, dtype=torch.float32),
+            torch.empty(0, max_numero, dtype=torch.float32),
+        )
+
+    features, multihot = construir_features_temporales(
+        df, columnas, max_numero, cant_bolas=cant_bolas
+    )
+    sec_base = features if enriquecido else multihot
+    n_rows = len(sec_base)
+
+    # Ventanas deslizantes vectorizadas (sin bucles pesados en Python)
+    x_arr = np.lib.stride_tricks.sliding_window_view(sec_base[:-1], ventana, axis=0)
+    # sliding_window_view coloca la dimensión de ventana al final: (N_seq, F, ventana) -> transponer
+    x_arr = np.ascontiguousarray(np.swapaxes(x_arr, 1, 2))
+    y_arr = np.ascontiguousarray(multihot[ventana:n_rows])
+
+    return (
+        torch.from_numpy(x_arr).to(dtype=torch.float32),
+        torch.from_numpy(y_arr).to(dtype=torch.float32),
+    )
+
+
+def preparar_ultima_secuencia_lstm(
+    df: pd.DataFrame,
+    columnas: list[str],
+    max_numero: int,
+    ventana: int = VENTANA_TEMPORAL_DEFAULT,
+    enriquecido: bool = True,
+    cant_bolas: Optional[int] = None,
+) -> Optional[torch.Tensor]:
+    """
+    Construye el tensor de entrada para predecir el PRÓXIMO sorteo futuro utilizando
+    estrictamente los últimos `ventana` sorteos registrados (incluyendo el más reciente).
+
+    Args:
+        df (pd.DataFrame): Historial ordenado cronológicamente.
+        columnas (list[str]): Columnas de bolas principales.
+        max_numero (int): Número máximo del bombo.
+        ventana (int, opcional): Longitud de la ventana temporal.
+        enriquecido (bool, opcional): Si True, usa features multi-canal.
+        cant_bolas (int, opcional): Bolas por sorteo.
+
+    Returns:
+        Optional[torch.Tensor]: Tensor de forma (1, ventana, feat_dim) o None si faltan datos.
+    """
+    if df.empty or len(df) < ventana:
+        return None
+    features, multihot = construir_features_temporales(
+        df, columnas, max_numero, cant_bolas=cant_bolas
+    )
+    sec_base = features if enriquecido else multihot
+    ultima = np.ascontiguousarray(sec_base[-ventana:])
+    return torch.from_numpy(ultima).unsqueeze(0).to(dtype=torch.float32)
+
+
+def evaluar_modelo_probabilistico(
+    probs: np.ndarray,
+    y_true: np.ndarray,
+    cant_bolas: int,
+) -> dict[str, float]:
+    """
+    Evalúa la calidad probabilística y predictiva de un modelo frente a la línea base
+    uniforme aleatoria teórica: Log-Loss (BCE), Brier Score, Error de Calibración (ECE),
+    aciertos medios en Top-k y Recall@15.
+
+    Args:
+        probs (np.ndarray): Probabilidades predichas (M, N).
+        y_true (np.ndarray): Etiquetas multi-hot reales (M, N).
+        cant_bolas (int): Número de bolas por sorteo (k).
+
+    Returns:
+        dict[str, float]: Diccionario con métricas del modelo y sus referencias aleatorias.
+    """
+    if len(probs) == 0:
+        return {}
+
+    n_balls = probs.shape[1]
+    p_base = cant_bolas / float(n_balls)
+    eps = 1e-7
+    p_clip = np.clip(probs, eps, 1.0 - eps)
+
+    bce = float(-np.mean(y_true * np.log(p_clip) + (1.0 - y_true) * np.log(1.0 - p_clip)))
+    bce_base = float(-(p_base * np.log(p_base) + (1.0 - p_base) * np.log(1.0 - p_base)))
+
+    brier = float(np.mean((probs - y_true) ** 2))
+    brier_base = float(p_base * (1.0 - p_base))
+
+    # Expected Calibration Error (ECE) en 10 bins
+    p_flat = probs.ravel()
+    y_flat = y_true.ravel()
+    bins = np.linspace(0.0, 1.0, 11)
+    ece = 0.0
+    total = float(len(p_flat))
+    for b_idx in range(10):
+        low, high = bins[b_idx], bins[b_idx + 1]
+        mask = (p_flat >= low) & (p_flat < high if b_idx < 9 else p_flat <= high)
+        count = int(mask.sum())
+        if count > 0:
+            ece += (count / total) * abs(float(p_flat[mask].mean()) - float(y_flat[mask].mean()))
+
+    # Aciertos medios en Top-k y Top-15
+    topk_idx = np.argsort(-probs, axis=1)[:, :cant_bolas]
+    hits_k = float(np.mean(np.take_along_axis(y_true, topk_idx, axis=1).sum(axis=1)))
+    rand_hits_k = float((cant_bolas * cant_bolas) / float(n_balls))
+
+    k15 = min(15, n_balls)
+    top15_idx = np.argsort(-probs, axis=1)[:, :k15]
+    hits_15 = float(np.mean(np.take_along_axis(y_true, top15_idx, axis=1).sum(axis=1)))
+    rand_hits_15 = float((k15 * cant_bolas) / float(n_balls))
+
+    return {
+        "val_bce": round(bce, 5),
+        "baseline_bce": round(bce_base, 5),
+        "val_brier": round(brier, 5),
+        "baseline_brier": round(brier_base, 5),
+        "val_ece": round(float(ece), 5),
+        "mean_prob": round(float(probs.mean()), 5),
+        "true_prob": round(p_base, 5),
+        "hit_at_k": round(hits_k, 4),
+        "rand_hit_at_k": round(rand_hits_k, 4),
+        "hit_at_15": round(hits_15, 4),
+        "rand_hit_at_15": round(rand_hits_15, 4),
+    }
+
+
+def _calibrar_temperatura(
+    modelo: LSTMLoteria,
+    x_val: torch.Tensor,
+    y_val: torch.Tensor,
+    device: torch.device,
+) -> float:
+    """
+    Ajusta el parámetro escalar de temperatura sobre el conjunto de validación
+    para minimizar la pérdida BCE exacta y garantizar probabilidades calibradas.
+    """
+    modelo.eval()
+    with torch.no_grad():
+        logits = modelo(x_val.to(device))
+        targets = y_val.to(device)
+        criterion = nn.BCEWithLogitsLoss()
+
+        # Búsqueda en rejilla fina (más robusta y rápida que LBFGS en 1D)
+        best_t = 1.0
+        best_loss = float(criterion(logits, targets).item())
+        for t_cand in np.concatenate([np.linspace(0.5, 2.0, 31), np.linspace(2.2, 5.0, 15)]):
+            loss_val = float(criterion(logits / float(t_cand), targets).item())
+            if loss_val < best_loss:
+                best_loss = loss_val
+                best_t = float(t_cand)
+
+    modelo.temperature.fill_(best_t)
+    return best_t
 
 
 def entrenar_lstm(
@@ -584,32 +1008,43 @@ def entrenar_lstm(
     hp: Optional[HiperparametrosLSTM] = None,
     verbose: bool = False,
     val_split: float = 0.15,
-) -> None:
+) -> dict[str, float]:
     """
-    Entrena los pesos del modelo LSTM utilizando pérdida ponderada por desbalance (BCEWithLogitsLoss),
-    optimizador AdamW, corte de gradientes, scheduler y parada temprana (early stopping).
+    Entrena los pesos del modelo neuronal temporal utilizando pérdida BCE calibrada
+    (con suavizado de etiquetas centrado en el prior k/N, eliminando el sesgo de pos_weight),
+    optimizador AdamW, CosineAnnealingLR con calentamiento, corte de gradientes,
+    parada temprana (early stopping) y calibración post-hoc de temperatura.
 
     Args:
         modelo (LSTMLoteria): Modelo a entrenar.
-        x_tensor (torch.Tensor): Tensores de entrada.
-        y_tensor (torch.Tensor): Tensores de salida objetivo.
-        hp (HiperparametrosLSTM, opcional): Parámetros de épocas y optimizador.
-        verbose (bool, opcional): Activa el reporte de pérdida por época en consola.
-        val_split (float, opcional): Proporción de datos reservada para validación.
+        x_tensor (torch.Tensor): Tensores de entrada (N_seq, Ventana, in_features).
+        y_tensor (torch.Tensor): Tensores de salida objetivo (N_seq, input_size).
+        hp (HiperparametrosLSTM, opcional): Hiperparámetros de entrenamiento.
+        verbose (bool, opcional): Activa el reporte de pérdida y métricas en consola.
+        val_split (float, opcional): Proporción final reservada cronológicamente para validación.
+
+    Returns:
+        dict[str, float]: Métricas de evaluación y calibración sobre validación.
     """
     if hp is None:
         hp = HiperparametrosLSTM()
 
     torch.manual_seed(42)
     np.random.seed(42)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
 
     n_samples = len(x_tensor)
     if n_samples < 20:
-        return
+        return {}
+
+    device = _seleccionar_dispositivo()
+    modelo.to(device)
 
     n_val = max(1, int(n_samples * val_split))
     n_train = n_samples - n_val
 
+    # División estrictamente cronológica (sin fuga temporal)
     x_train, y_train = x_tensor[:n_train], y_tensor[:n_train]
     x_val, y_val = x_tensor[n_train:], y_tensor[n_train:]
 
@@ -618,60 +1053,76 @@ def entrenar_lstm(
     train_loader = DataLoader(train_ds, batch_size=hp.batch_size, shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=hp.batch_size, shuffle=False)
 
-    # Ponderación para clases positivas (corrige el sesgo de la baja probabilidad base)
-    max_num = modelo.input_size
-    cant_unos = y_tensor.sum(dim=1).mean().item()
-    if cant_unos < 1.0:
-        cant_unos = 6.0
-    pos_weight_val = max(1.0, (max_num - cant_unos) / cant_unos)
-    pos_weight = torch.tensor([pos_weight_val], dtype=torch.float32)
+    cant_bolas = max(1, int(round(y_tensor.sum(dim=1).mean().item())))
+    p0 = cant_bolas / float(max(modelo.input_size, 1))
+    eps = hp.label_smoothing
 
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-    optimizer = torch.optim.AdamW(modelo.parameters(), lr=hp.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=3, min_lr=1e-5
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.AdamW(
+        modelo.parameters(), lr=hp.lr, weight_decay=hp.weight_decay
     )
+    warmup_epochs = min(3, max(1, hp.epochs // 10))
+
+    def _lr_lambda(ep: int) -> float:
+        if ep < warmup_epochs:
+            return float(ep + 1) / float(warmup_epochs)
+        progress = (ep - warmup_epochs) / float(max(1, hp.epochs - warmup_epochs))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
     best_val_loss = float("inf")
     best_weights = None
     patience_counter = 0
+    epochs_run = 0
 
     for epoch in range(1, hp.epochs + 1):
+        epochs_run = epoch
         modelo.train()
         total_train_loss = 0.0
         for batch_x, batch_y in train_loader:
-            optimizer.zero_grad()
+            batch_x = batch_x.to(device)
+            batch_y = batch_y.to(device)
+            # Label smoothing centrado en el prior teórico p0 (preserva calibración marginal)
+            if eps > 0.0:
+                batch_y_smooth = batch_y * (1.0 - eps) + p0 * eps
+            else:
+                batch_y_smooth = batch_y
+
+            optimizer.zero_grad(set_to_none=True)
             logits = modelo(batch_x)
-            loss = criterion(logits, batch_y)
+            loss = criterion(logits, batch_y_smooth)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(modelo.parameters(), max_norm=1.0)
             optimizer.step()
             total_train_loss += loss.item()
 
+        scheduler.step()
         avg_train = total_train_loss / len(train_loader)
 
-        # Validación
+        # Validación sin smoothing (BCE real)
         modelo.eval()
         total_val_loss = 0.0
         with torch.no_grad():
             for vx, vy in val_loader:
+                vx = vx.to(device)
+                vy = vy.to(device)
                 v_logits = modelo(vx)
                 v_loss = criterion(v_logits, vy)
                 total_val_loss += v_loss.item()
 
         avg_val = total_val_loss / len(val_loader)
-        scheduler.step(avg_val)
 
-        if avg_val < best_val_loss:
+        if avg_val < best_val_loss - 1e-6:
             best_val_loss = avg_val
-            best_weights = {k: v.cpu().clone() for k, v in modelo.state_dict().items()}
+            best_weights = {k: v.detach().cpu().clone() for k, v in modelo.state_dict().items()}
             patience_counter = 0
         else:
             patience_counter += 1
 
         if verbose and (epoch % 5 == 0 or epoch == 1 or epoch == hp.epochs):
             print(
-                f"  Época {epoch:2d}/{hp.epochs} | Train Loss: {avg_train:.4f} | Val Loss: {avg_val:.4f} (mejor: {best_val_loss:.4f})"
+                f"  Época {epoch:2d}/{hp.epochs} | Train BCE: {avg_train:.4f} | Val BCE: {avg_val:.4f} (mejor: {best_val_loss:.4f})"
             )
 
         if patience_counter >= hp.patience:
@@ -681,7 +1132,32 @@ def entrenar_lstm(
 
     if best_weights is not None:
         modelo.load_state_dict(best_weights)
+
+    # Calibración post-hoc de temperatura en validación
+    best_temp = _calibrar_temperatura(modelo, x_val, y_val, device)
+
+    # Evaluación final de métricas en validación
     modelo.eval()
+    with torch.no_grad():
+        val_probs = modelo.predecir_probabilidades(x_val.to(device)).cpu().numpy()
+
+    metricas = evaluar_modelo_probabilistico(val_probs, y_val.numpy(), cant_bolas)
+    metricas["temperature"] = round(best_temp, 4)
+    metricas["epochs_run"] = float(epochs_run)
+
+    # Devolver el modelo a CPU para inferencia ligera y persistencia agnóstica de dispositivo
+    modelo.to("cpu")
+    modelo.eval()
+
+    if verbose and metricas:
+        print(
+            f"  Validación ({device.type.upper()}): BCE={metricas['val_bce']:.4f} "
+            f"(base={metricas['baseline_bce']:.4f}) | Brier={metricas['val_brier']:.4f} "
+            f"(base={metricas['baseline_brier']:.4f}) | ECE={metricas['val_ece']:.4f} | "
+            f"T={best_temp:.2f} | Hit@k={metricas['hit_at_k']:.3f} (rand={metricas['rand_hit_at_k']:.3f})"
+        )
+
+    return metricas
 
 
 def predecir_distribucion_completa_lstm(
@@ -693,7 +1169,7 @@ def predecir_distribucion_completa_lstm(
 
     Args:
         modelo (LSTMLoteria): Modelo de predicción entrenado.
-        ultima_secuencia (torch.Tensor): Última secuencia observada (1, Ventana, Rango).
+        ultima_secuencia (torch.Tensor): Última secuencia observada (1, Ventana, in_features).
 
     Returns:
         dict[int, float]: Diccionario con mapeo de cada número a su probabilidad calibrada.
@@ -718,7 +1194,7 @@ def predecir_tendencias_lstm(
 
     Args:
         modelo (LSTMLoteria): Modelo de predicción entrenado.
-        ultima_secuencia (torch.Tensor): Última secuencia observada (1, Ventana, Rango).
+        ultima_secuencia (torch.Tensor): Última secuencia observada (1, Ventana, in_features).
         top_k (int, opcional): Número de predicciones principales a retornar.
 
     Returns:
@@ -736,7 +1212,7 @@ def predecir_tendencias_lstm(
 
 def ruta_modelo_guardado(tipo_sorteo: str) -> Path:
     """
-    Devuelve la ruta absoluta del archivo de pesos guardados (.pt) del modelo LSTM.
+    Devuelve la ruta absoluta del archivo de pesos guardados (.pt) del modelo temporal.
 
     Args:
         tipo_sorteo (str): Tipo del sorteo.
@@ -745,6 +1221,11 @@ def ruta_modelo_guardado(tipo_sorteo: str) -> Path:
         Path: Ruta de persistencia.
     """
     return RUTA_MODELOS / f"lstm_{tipo_sorteo}.pt"
+
+
+def ruta_meta_modelo(tipo_sorteo: str) -> Path:
+    """Devuelve la ruta del archivo JSON de metadatos y métricas del modelo."""
+    return RUTA_MODELOS / f"lstm_{tipo_sorteo}_meta.json"
 
 
 def modelo_existe(tipo_sorteo: str) -> bool:
@@ -760,29 +1241,88 @@ def modelo_existe(tipo_sorteo: str) -> bool:
     return ruta_modelo_guardado(tipo_sorteo).exists()
 
 
-def guardar_modelo(modelo: LSTMLoteria, tipo_sorteo: str) -> None:
+def guardar_modelo(
+    modelo: LSTMLoteria,
+    tipo_sorteo: str,
+    metricas: Optional[dict[str, Any]] = None,
+    ventana: int = VENTANA_TEMPORAL_DEFAULT,
+) -> None:
     """
-    Guarda el diccionario de estados del modelo en el disco de manera atómica
-    escribiendo primero en un archivo temporal para evitar corrupción de pesos.
+    Guarda el diccionario de estados del modelo en disco de manera atómica
+    usando un archivo temporal único (seguro frente a hilos concurrentes)
+    y persiste los metadatos de arquitectura y métricas de validación en JSON.
 
     Args:
         modelo (LSTMLoteria): Modelo entrenado a guardar.
         tipo_sorteo (str): Nombre identificativo del sorteo.
+        metricas (dict, opcional): Métricas de validación del entrenamiento.
+        ventana (int, opcional): Ventana temporal usada durante el entrenamiento.
     """
     ruta = ruta_modelo_guardado(tipo_sorteo)
-    temp_ruta = ruta.with_suffix(".tmp")
-    torch.save(modelo.state_dict(), temp_ruta)
-    temp_ruta.replace(ruta)
+    RUTA_MODELOS.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=RUTA_MODELOS, suffix=".tmp")
+    os.close(fd)
+    temp_ruta = Path(temp_name)
+    try:
+        state_cpu = {k: v.detach().cpu() for k, v in modelo.state_dict().items()}
+        torch.save(state_cpu, temp_ruta)
+        temp_ruta.replace(ruta)
+    except Exception:
+        if temp_ruta.exists():
+            temp_ruta.unlink(missing_ok=True)
+        raise
+
+    meta = {
+        "arch": "TCN_BiGRU_Attn_v2",
+        "input_size": modelo.input_size,
+        "in_features": getattr(modelo, "in_features", modelo.input_size),
+        "hidden_size": modelo.hidden_size,
+        "num_capas": getattr(modelo, "num_capas", 2),
+        "dropout": getattr(modelo, "dropout_rate", 0.3),
+        "cant_bolas": getattr(modelo, "cant_bolas", 6),
+        "ventana": ventana,
+        "temperature": float(modelo.temperature.item()) if hasattr(modelo, "temperature") else 1.0,
+        "metricas": metricas or {},
+        "trained_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    meta_ruta = ruta_meta_modelo(tipo_sorteo)
+    fd_m, temp_meta_name = tempfile.mkstemp(dir=RUTA_MODELOS, suffix=".meta.tmp")
+    os.close(fd_m)
+    temp_meta = Path(temp_meta_name)
+    try:
+        temp_meta.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        temp_meta.replace(meta_ruta)
+    except Exception:
+        if temp_meta.exists():
+            temp_meta.unlink(missing_ok=True)
+        raise
 
 
-def cargar_modelo(tipo_sorteo: str, input_size: int) -> Optional[LSTMLoteria]:
+def cargar_meta_modelo(tipo_sorteo: str) -> dict[str, Any]:
+    """Lee de forma segura los metadatos del modelo guardado si existen."""
+    meta_ruta = ruta_meta_modelo(tipo_sorteo)
+    try:
+        if meta_ruta.exists():
+            return json.loads(meta_ruta.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def cargar_modelo(
+    tipo_sorteo: str,
+    input_size: int,
+    in_features: Optional[int] = None,
+) -> Optional[LSTMLoteria]:
     """
-    Carga e inicializa el modelo de predicción LSTM guardado previamente en disco
-    utilizando weights_only=True para prevenir riesgos de deserialización de código arbitrario.
+    Carga e inicializa el modelo neuronal guardado previamente en disco
+    utilizando weights_only=True para prevenir riesgos de deserialización arbitraria.
+    Infiere automáticamente la arquitectura exacta desde el state_dict o metadatos.
 
     Args:
         tipo_sorteo (str): Nombre del sorteo.
         input_size (int): Dimensión del bombo de números.
+        in_features (int, opcional): Dimensión esperada de entrada por paso temporal.
 
     Returns:
         Optional[LSTMLoteria]: Instancia de la red entrenada lista para inferencia,
@@ -791,12 +1331,44 @@ def cargar_modelo(tipo_sorteo: str, input_size: int) -> Optional[LSTMLoteria]:
     ruta = ruta_modelo_guardado(tipo_sorteo)
     if not ruta.exists():
         return None
-    modelo = LSTMLoteria(input_size=input_size)
     try:
         state_dict = torch.load(ruta, map_location="cpu", weights_only=True)
-        modelo.load_state_dict(state_dict)
-        modelo.eval()
-        return modelo
+        if not isinstance(state_dict, dict):
+            return None
+
+        # Inferir dimensiones directamente desde los pesos guardados si es arquitectura v2
+        if "input_proj.weight" in state_dict and "fc_output.weight" in state_dict:
+            saved_in_features = int(state_dict["input_proj.weight"].shape[1])
+            saved_out_size = int(state_dict["fc_output.weight"].shape[0])
+            saved_hidden = int(state_dict["fc_hidden.weight"].shape[0])
+            if saved_out_size != input_size:
+                logger.warning(
+                    f"Dimensión incompatible para {tipo_sorteo}: modelo={saved_out_size}, esperado={input_size}"
+                )
+                return None
+            if in_features is not None and saved_in_features != in_features:
+                logger.warning(
+                    f"Features incompatibles para {tipo_sorteo}: modelo={saved_in_features}, esperado={in_features}"
+                )
+                return None
+            meta = cargar_meta_modelo(tipo_sorteo)
+            modelo = LSTMLoteria(
+                input_size=input_size,
+                hidden_size=saved_hidden,
+                num_capas=int(meta.get("num_capas", 2)),
+                dropout=float(meta.get("dropout", 0.3)),
+                in_features=saved_in_features,
+                cant_bolas=int(meta.get("cant_bolas", 6)),
+            )
+            modelo.load_state_dict(state_dict)
+            modelo.eval()
+            return modelo
+
+        # Checkpoint legado (arquitectura anterior incompatible): pedir reentrenamiento
+        logger.warning(
+            f"El checkpoint guardado para {tipo_sorteo} usa una arquitectura anterior; se requiere reentrenamiento."
+        )
+        return None
     except Exception as e:
         logger.warning(f"No se pudieron cargar los pesos del modelo para {tipo_sorteo}: {e}")
         return None
@@ -849,7 +1421,13 @@ class ResultadoAnalisis:
         self.markov: dict[str, dict] = {}
         self.lstm_top: list[tuple[int, float]] = []
         self.lstm_distribucion: dict[int, float] = {}
+        self.bayesian_distribucion: dict[int, float] = {}
+        self.markov_bolas_distribucion: dict[int, float] = {}
+        self.pmi_matriz: Optional[np.ndarray] = None
+        self.estadisticas_suma: Optional[tuple[float, float]] = None
+        self.metricas_modelo: dict[str, Any] = {}
         self.frecuencias_especiales: pd.DataFrame = pd.DataFrame()
+        self.especiales_resumen: dict[str, dict[int, tuple[int, pd.Timestamp]]] = {}
 
 
 def ejecutar_analisis(
@@ -857,15 +1435,16 @@ def ejecutar_analisis(
 ) -> ResultadoAnalisis:
     """
     Función orquestadora que ejecuta los análisis descriptivos de frecuencias, combinaciones,
-    cadenas de Markov y predicciones neuronales de LSTM sobre el tipo de sorteo seleccionado.
+    cadenas de Markov, modelos estadísticos (Bayesiano + Markov/PMI por bola) y la red neuronal
+    temporal híbrida sobre el tipo de sorteo seleccionado.
     Utiliza una capa de caché en memoria de Django para respuestas instantáneas (<10ms).
 
     Args:
         tipo_sorteo (str): Nombre del sorteo (p. ej. 'primitiva', 'gordo').
-        entrenar (bool, opcional): Permite forzar el reentrenamiento de la red LSTM (False por defecto).
+        entrenar (bool, opcional): Permite forzar el reentrenamiento de la red neuronal (False por defecto).
 
     Returns:
-        ResultadoAnalisis: Estructura con todos los datos e indicadores estadísticos.
+        ResultadoAnalisis: Estructura con todos los datos e indicadores estadísticos y de ML.
     """
     clave = clave_cache_analisis(tipo_sorteo)
     if not entrenar:
@@ -882,6 +1461,13 @@ def ejecutar_analisis(
     resultado.total_sorteos = len(df)
     cols = cfg["numeros"]
     cols_esp = cfg["numeros_especiales"]
+    limites = LIMITES_SORTEO.get(tipo_sorteo)
+    max_num = (
+        int(limites["max_num"])
+        if limites
+        else int(pd.concat([df[c] for c in cols]).dropna().max())
+    )
+    cant_bolas = int(limites["cant_bolas"]) if limites else len(cols)
 
     resultado.frecuencias = analizar_frecuencia_numeros(df, cols)
     resultado.patrones_temporales = analizar_diferencia_fechas(df, cols)
@@ -893,6 +1479,20 @@ def ejecutar_analisis(
         resultado.indice_tendencia = calcular_indice_tendencia(
             resultado.frecuencias, resultado.patrones_temporales, prox
         )
+
+    # Estadísticas históricas de la suma para coherencia combinatoria
+    sumas_validas = df[cols].dropna(how="any").sum(axis=1).to_numpy(dtype=np.float64)
+    if len(sumas_validas) >= 2:
+        std_s = float(np.std(sumas_validas))
+        resultado.estadisticas_suma = (float(np.mean(sumas_validas)), std_s if std_s > 1e-6 else 1.0)
+
+    # Modelos estadísticos complementarios (Bayesiano + Markov/PMI bola-a-bola)
+    resultado.bayesian_distribucion = calcular_probabilidades_bayesianas(
+        df, cols, max_num, cant_bolas
+    )
+    resultado.markov_bolas_distribucion, resultado.pmi_matriz = calcular_score_coocurrencia_markov(
+        df, cols, max_num, cant_bolas
+    )
 
     for tipo in MarkovLoteria.TIPOS_ESTADO:
         markov = MarkovLoteria(tipo_estado=tipo)
@@ -906,25 +1506,55 @@ def ejecutar_analisis(
             "distribucion": dist,
         }
 
-    max_num = int(pd.concat([df[c] for c in cols]).dropna().max())
-    ventana = 10
-    x_tensor, y_tensor = preparar_secuencias_lstm(df, cols, max_num, ventana)
+    ventana = VENTANA_TEMPORAL_DEFAULT
+    in_features = NUM_CANALES_BOLA * max_num + NUM_FEATURES_CALENDARIO
+    x_tensor, y_tensor = preparar_secuencias_lstm(
+        df, cols, max_num, ventana=ventana, enriquecido=True, cant_bolas=cant_bolas
+    )
 
     if x_tensor.shape[0] >= 20:
         if not entrenar:
-            modelo = cargar_modelo(tipo_sorteo, max_num)
+            modelo = cargar_modelo(tipo_sorteo, max_num, in_features=in_features)
+            if modelo is not None:
+                meta = cargar_meta_modelo(tipo_sorteo)
+                resultado.metricas_modelo = meta.get("metricas", {})
         else:
-            modelo = LSTMLoteria(input_size=max_num)
-            entrenar_lstm(modelo, x_tensor, y_tensor, verbose=True)
-            guardar_modelo(modelo, tipo_sorteo)
+            hp = HiperparametrosLSTM(ventana=ventana)
+            modelo = LSTMLoteria(
+                input_size=max_num,
+                hidden_size=64,
+                num_capas=2,
+                dropout=0.3,
+                in_features=in_features,
+                cant_bolas=cant_bolas,
+            )
+            metricas = entrenar_lstm(modelo, x_tensor, y_tensor, hp=hp, verbose=True)
+            guardar_modelo(modelo, tipo_sorteo, metricas=metricas, ventana=ventana)
+            resultado.metricas_modelo = metricas
 
         if modelo is not None:
-            ultima_seq = x_tensor[-1].unsqueeze(0)
-            resultado.lstm_distribucion = predecir_distribucion_completa_lstm(modelo, ultima_seq)
-            resultado.lstm_top = predecir_tendencias_lstm(modelo, ultima_seq, top_k=15)
+            # CORRECCIÓN CRÍTICA: predecir el PRÓXIMO sorteo usando los últimos `ventana` sorteos
+            # (incluyendo el más reciente), en lugar de x_tensor[-1] que predecía el último ya ocurrido.
+            ultima_seq = preparar_ultima_secuencia_lstm(
+                df, cols, max_num, ventana=ventana, enriquecido=True, cant_bolas=cant_bolas
+            )
+            if ultima_seq is not None:
+                resultado.lstm_distribucion = predecir_distribucion_completa_lstm(modelo, ultima_seq)
+                resultado.lstm_top = predecir_tendencias_lstm(modelo, ultima_seq, top_k=15)
 
     if cols_esp:
         resultado.frecuencias_especiales = analizar_frecuencia_numeros(df, cols_esp)
+        # Resumen vectorizado por columna especial (frecuencia y última aparición) sin reconsultar DB
+        for col_e in cols_esp:
+            if col_e in df.columns:
+                sub = df[["Fecha", col_e]].dropna()
+                if not sub.empty:
+                    sub_int = sub[col_e].astype(int)
+                    grp = sub.assign(_val=sub_int).groupby("_val")["Fecha"].agg(["count", "max"])
+                    resultado.especiales_resumen[col_e] = {
+                        int(num): (int(row["count"]), row["max"])
+                        for num, row in grp.iterrows()
+                    }
 
     cache.set(clave, resultado, timeout=3600)
     return resultado
@@ -946,7 +1576,7 @@ def _proxima_fecha(tipo_sorteo: str) -> date:
 
 
 # ---------------------------------------------------------------------------
-# LÓGICA DE PREDICCIONES SEMANALES Y APRENDIZAJE ADAPTATIVO
+# LÓGICA DE PREDICCIONES SEMANALES, ENSEMBLE Y OPTIMIZADOR COMBINATORIO
 # ---------------------------------------------------------------------------
 
 LIMITES_SORTEO = {
@@ -1032,12 +1662,292 @@ def obtener_pesos_adaptativos(tipo_sorteo: str) -> tuple[float, float]:
     return w_lstm, w_tendencia
 
 
+def normalizar_scores(
+    scores: dict[int, float],
+    rango: list[int],
+) -> dict[int, float]:
+    """
+    Normaliza un diccionario de puntuaciones a [0, 1] combinando estandarización
+    por rango percentil y z-score sigmoide. Garantiza que modelos con varianzas
+    distintas (p. ej. probabilidades calibradas frente a índices heurísticos)
+    contribuyan de forma equitativa en el ensemble.
+    """
+    if not rango:
+        return {}
+    vals = np.array([float(scores.get(n, 0.0)) for n in rango], dtype=np.float64)
+    std = float(np.std(vals))
+    if std < 1e-12:
+        return {n: 0.5 for n in rango}
+
+    # Z-score acotado por sigmoide + percentil de rango para robustez frente a outliers
+    z = (vals - float(np.mean(vals))) / std
+    z_sig = 1.0 / (1.0 + np.exp(-z))
+    orden = np.argsort(np.argsort(vals))
+    rank_norm = orden / float(max(len(rango) - 1, 1))
+    combinado = 0.6 * z_sig + 0.4 * rank_norm
+    return {n: float(combinado[idx]) for idx, n in enumerate(rango)}
+
+
+def optimizar_combinacion(
+    scores: dict[int, float],
+    rango: list[int],
+    cant_bolas: int,
+    estadisticas_suma: Optional[tuple[float, float]] = None,
+    markov_info: Optional[dict[str, dict]] = None,
+    pmi_matriz: Optional[np.ndarray] = None,
+    bolas_penalizadas: Optional[set[int]] = None,
+    penalizacion_solape: float = 0.0,
+    seed: int = 42,
+    n_candidatos: int = 500,
+) -> list[int]:
+    """
+    Optimiza la selección de una combinación de `cant_bolas` números combinando:
+    1. Puntuación media del modelo (objetivo principal).
+    2. Coherencia de suma histórica (distribución gaussiana + zona_suma de Markov).
+    3. Coherencia de paridad esperada según cadena de Markov.
+    4. Diversidad de decenas (evita concentrar todas las bolas en 1-2 decenas).
+    5. Penalización por secuencias de 3+ números consecutivos.
+    6. Sinergia de coocurrencia intra-sorteo (matriz PMI).
+    7. Penalización suave de solapamiento (opcional) para mejorar cobertura de boleto.
+
+    Returns:
+        list[int]: Combinación óptima ordenada ascendentemente.
+    """
+    if len(rango) <= cant_bolas:
+        return sorted(rango)
+
+    norm_scores = normalizar_scores(scores, rango)
+    score_arr = np.array([norm_scores[n] for n in rango], dtype=np.float64)
+    bolas_arr = np.array(rango, dtype=int)
+
+    # Extraer objetivos de Markov si están disponibles
+    prob_impar_dom = 0.5
+    prob_par_dom = 0.5
+    zona_suma_pref = None
+    if markov_info:
+        if "paridad" in markov_info and "distribucion" in markov_info["paridad"]:
+            dist_p = markov_info["paridad"]["distribucion"]
+            if hasattr(dist_p, "get"):
+                prob_impar_dom = float(dist_p.get("impar_dom", 0.35))
+                prob_par_dom = float(dist_p.get("par_dom", 0.35))
+        if "zona_suma" in markov_info and "distribucion" in markov_info["zona_suma"]:
+            dist_z = markov_info["zona_suma"]["distribucion"]
+            if hasattr(dist_z, "empty") and not dist_z.empty:
+                zona_suma_pref = str(dist_z.index[0])
+
+    # Estadísticas de suma (teóricas si no hay historial suficiente)
+    if estadisticas_suma is not None:
+        mu_s, sigma_s = estadisticas_suma
+    else:
+        mu_s = cant_bolas * (rango[0] + rango[-1]) / 2.0
+        sigma_s = max(10.0, mu_s * 0.22)
+
+    penalizadas = bolas_penalizadas or set()
+    min_decenas = min(3, cant_bolas)
+
+    def _evaluar(combo: list[int]) -> float:
+        # 1. Puntuación del modelo
+        obj = sum(norm_scores[b] for b in combo) / float(cant_bolas)
+
+        # 2. Coherencia de suma (campana gaussiana + ligero sesgo Markov zona_suma)
+        suma = float(sum(combo))
+        z_s = (suma - mu_s) / max(sigma_s, 1.0)
+        coherencia_suma = math.exp(-0.5 * (z_s ** 2))
+        if zona_suma_pref == "bajo" and suma < mu_s:
+            coherencia_suma += 0.15
+        elif zona_suma_pref == "alto" and suma > mu_s:
+            coherencia_suma += 0.15
+        elif zona_suma_pref == "medio" and abs(z_s) <= 0.6:
+            coherencia_suma += 0.15
+
+        # 3. Coherencia de paridad
+        impares = sum(1 for b in combo if b % 2 != 0)
+        pares = cant_bolas - impares
+        # Equilibrio natural (evitar todo pares o todo impares)
+        balance_paridad = 1.0 - abs(impares - pares) / float(cant_bolas)
+        if impares > pares and prob_impar_dom > prob_par_dom:
+            balance_paridad += 0.15
+        elif pares > impares and prob_par_dom > prob_impar_dom:
+            balance_paridad += 0.15
+
+        # 4. Dispersión por decenas
+        decenas_unicas = len({b // 10 for b in combo})
+        coherencia_decenas = min(1.0, decenas_unicas / float(min_decenas))
+
+        # 5. Penalización por 3 o más números consecutivos
+        consec_max = 1
+        consec_actual = 1
+        for idx in range(1, len(combo)):
+            if combo[idx] == combo[idx - 1] + 1:
+                consec_actual += 1
+                if consec_actual > consec_max:
+                    consec_max = consec_actual
+            else:
+                consec_actual = 1
+        pen_consec = 0.08 * max(0, consec_max - 2)
+
+        # 6. Sinergia PMI intra-sorteo (si existe)
+        pmi_bonus = 0.0
+        if pmi_matriz is not None and pmi_matriz.shape[0] >= max(combo):
+            pares_pmi = [
+                float(pmi_matriz[a - 1, b - 1])
+                for a, b in combinations(combo, 2)
+                if a >= 1 and b >= 1
+            ]
+            if pares_pmi:
+                pmi_bonus = float(np.clip(np.mean(pares_pmi), -0.5, 0.5)) * 0.04
+
+        # 7. Penalización suave de solapamiento con otras apuestas del boleto
+        pen_solape = 0.0
+        if penalizacion_solape > 0.0 and penalizadas:
+            solapes = sum(1 for b in combo if b in penalizadas)
+            pen_solape = penalizacion_solape * (solapes / float(cant_bolas))
+
+        return (
+            0.72 * obj
+            + 0.10 * coherencia_suma
+            + 0.08 * balance_paridad
+            + 0.06 * coherencia_decenas
+            + pmi_bonus
+            - pen_consec
+            - pen_solape
+        )
+
+    # Candidato base: greedy top-k
+    top_greedy = sorted(sorted(rango, key=lambda n: norm_scores[n], reverse=True)[:cant_bolas])
+    mejor_combo = top_greedy
+    mejor_valor = _evaluar(top_greedy)
+
+    # Muestreo ponderado determinista (softmax con varias temperaturas para explorar el entorno top)
+    rng = np.random.default_rng(seed)
+    n_pool = len(rango)
+    for temp, count in ((0.18, n_candidatos // 2), (0.35, n_candidatos // 2)):
+        logits = (score_arr - score_arr.max()) / temp
+        probs = np.exp(logits)
+        probs /= probs.sum()
+        for _ in range(count):
+            elegidas = rng.choice(bolas_arr, size=cant_bolas, replace=False, p=probs)
+            combo = sorted(int(x) for x in elegidas)
+            val = _evaluar(combo)
+            if val > mejor_valor:
+                mejor_valor = val
+                mejor_combo = combo
+
+    return mejor_combo
+
+
+def _generar_especiales_sugeridos(
+    tipo_sorteo: str,
+    resultado: ResultadoAnalisis,
+    bolas_por_apuesta: list[list[int]],
+) -> list[list[int]]:
+    """
+    Genera los números especiales para las 3 apuestas respetando estrictamente el bombo
+    [min, max] de cada posición especial definida en LIMITES_SORTEO.
+    - Si todas las posiciones comparten bombo (p. ej. Estrellas 1..12 en Euromillones),
+      agrupa estadísticas y selecciona valores distintos por apuesta.
+    - Si cada posición tiene un bombo diferente (p. ej. Complementario 1..49 y Reintegro 0..9
+      en Primitiva), calcula puntuaciones independientes en cada rango válido y evita que
+      el Complementario colisione con las bolas principales de la apuesta.
+    """
+    limites = LIMITES_SORTEO.get(tipo_sorteo, {})
+    especiales_cfg = limites.get("especiales", [])
+    if not especiales_cfg:
+        return [[], [], []]
+
+    resumen = getattr(resultado, "especiales_resumen", {})
+    fecha_ref = pd.to_datetime(date.today())
+
+    def _puntuar_bombo(nombres_cols: list[str], min_v: int, max_v: int) -> list[int]:
+        conteos: dict[int, int] = {v: 0 for v in range(min_v, max_v + 1)}
+        ultimas: dict[int, pd.Timestamp] = {}
+        for col in nombres_cols:
+            for num, (cnt, ult_f) in resumen.get(col, {}).items():
+                if min_v <= num <= max_v:
+                    conteos[num] += cnt
+                    if num not in ultimas or ult_f > ultimas[num]:
+                        ultimas[num] = ult_f
+
+        max_freq = max(conteos.values()) if conteos else 1
+        max_freq = max(max_freq, 1)
+        scored: list[tuple[int, float]] = []
+        for num in range(min_v, max_v + 1):
+            frec = conteos[num]
+            ult = ultimas.get(num, fecha_ref - pd.Timedelta(days=120))
+            dias_sin_salir = max(0, (fecha_ref - ult).days)
+            urgencia = 1.0 - math.exp(-dias_sin_salir / 60.0)
+            score = 0.55 * urgencia + 0.45 * (frec / float(max_freq))
+            scored.append((num, score))
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return [num for num, _ in scored]
+
+    rangos_unicos = {(e["min"], e["max"]) for e in especiales_cfg}
+
+    # Caso 1: Mismo bombo para todas las especiales (ej. Euromillones Estrellas 1..12 o Gordo Clave 0..9)
+    if len(rangos_unicos) == 1:
+        min_v, max_v = next(iter(rangos_unicos))
+        cant_esp = len(especiales_cfg)
+        cols_names = [e["nombre"] for e in especiales_cfg]
+        ordenados = _puntuar_bombo(cols_names, min_v, max_v)
+        especiales_sugeridos: list[list[int]] = [[], [], []]
+        usados: set[int] = set()
+        for i in range(3):
+            seleccion: list[int] = []
+            for n in ordenados:
+                if n not in usados:
+                    usados.add(n)
+                    seleccion.append(n)
+                    if len(seleccion) == cant_esp:
+                        break
+            if len(seleccion) < cant_esp:
+                for n in ordenados:
+                    if n not in seleccion:
+                        seleccion.append(n)
+                        if len(seleccion) == cant_esp:
+                            break
+            especiales_sugeridos[i] = sorted(seleccion)
+        return especiales_sugeridos
+
+    # Caso 2: Bombos distintos por posición (ej. Primitiva: Complementario 1..49, Reintegro 0..9)
+    especiales_sugeridos = [[], [], []]
+    for esp_info in especiales_cfg:
+        col_name = esp_info["nombre"]
+        min_v, max_v = int(esp_info["min"]), int(esp_info["max"])
+        ordenados = _puntuar_bombo([col_name], min_v, max_v)
+        usados_pos: set[int] = set()
+        es_complementario = col_name.lower() == "complementario"
+        for i in range(3):
+            bolas_bet = set(bolas_por_apuesta[i]) if i < len(bolas_por_apuesta) else set()
+            elegido = None
+            for n in ordenados:
+                if n in usados_pos:
+                    continue
+                if es_complementario and n in bolas_bet:
+                    continue
+                elegido = n
+                usados_pos.add(n)
+                break
+            if elegido is None:
+                for n in ordenados:
+                    if not (es_complementario and n in bolas_bet):
+                        elegido = n
+                        break
+            especiales_sugeridos[i].append(elegido if elegido is not None else min_v)
+
+    return especiales_sugeridos
+
+
 def generar_predicciones_semanales(
     tipo_sorteo: str, anio: int, semana: int
 ) -> PrediccionSemanal:
     """
     Genera y guarda 3 combinaciones estimadas utilizando las 3 estrategias:
-    LSTM Pura, Tendencia Pura e Híbrida Adaptativa (con pesos auto-ajustados).
+    1. Red Neuronal Temporal (lstm_pura): optimizada directamente desde el modelo neuronal.
+    2. Tendencia + Bayesiano (tendencia_pura): optimizada desde el índice de tendencia y modelo bayesiano.
+    3. Híbrida Adaptativa (hibrida_adaptativa): ensemble normalizado de 4 modelos
+       (Red Neuronal + Tendencia + Bayesiano + Markov bola-a-bola) con pesos adaptativos
+       y optimización combinatoria coherente con cadenas de Markov y PMI.
 
     Args:
         tipo_sorteo (str): Tipo del sorteo.
@@ -1063,136 +1973,102 @@ def generar_predicciones_semanales(
     resultado = ejecutar_analisis(tipo_sorteo, entrenar=False)
     limites = LIMITES_SORTEO[tipo_sorteo]
     cant_bolas = limites["cant_bolas"]
+    todas_bolas_rango = list(range(limites["min_num"], limites["max_num"] + 1))
 
-    # 1. Obtener puntuación completa de LSTM (todos los números, no sólo top 15)
+    # 1. Distribución del modelo neuronal temporal
     lstm_probs = getattr(resultado, "lstm_distribucion", {})
     if not lstm_probs and resultado.lstm_top:
         lstm_probs = {n: p for n, p in resultado.lstm_top}
 
-    # 2. Obtener puntuación de Tendencia
-    tendencia_scores = {}
+    # 2. Puntuación de Tendencia (vectorizado sin iterrows)
+    tendencia_scores: dict[int, float] = {}
     if not resultado.indice_tendencia.empty:
-        for _, row in resultado.indice_tendencia.iterrows():
-            tendencia_scores[int(row["Numero"])] = float(row["Indice"])
+        tendencia_scores = dict(
+            zip(
+                resultado.indice_tendencia["Numero"].astype(int),
+                resultado.indice_tendencia["Indice"].astype(float),
+            )
+        )
 
-    # Normalizar puntuaciones para la estrategia híbrida
-    max_t = max(tendencia_scores.values()) if tendencia_scores else 1.0
-    min_t = min(tendencia_scores.values()) if tendencia_scores else 0.0
-    rango_t = (max_t - min_t) if max_t != min_t else 1.0
+    # 3. Modelos estadísticos complementarios (Bayesiano + Markov bola-a-bola)
+    bayes_probs = getattr(resultado, "bayesian_distribucion", {})
+    markov_bolas = getattr(resultado, "markov_bolas_distribucion", {})
+    pmi_matriz = getattr(resultado, "pmi_matriz", None)
+    est_suma = getattr(resultado, "estadisticas_suma", None)
+    markov_info = resultado.markov
 
-    tendencia_norm = {
-        num: (val - min_t) / rango_t for num, val in tendencia_scores.items()
-    }
+    # Normalizar todos los modelos a una escala homogénea [0, 1] antes de combinar
+    lstm_norm = normalizar_scores(lstm_probs, todas_bolas_rango) if lstm_probs else {n: 0.5 for n in todas_bolas_rango}
+    tend_norm = normalizar_scores(tendencia_scores, todas_bolas_rango) if tendencia_scores else {n: 0.5 for n in todas_bolas_rango}
+    bayes_norm = normalizar_scores(bayes_probs, todas_bolas_rango) if bayes_probs else {n: 0.5 for n in todas_bolas_rango}
+    markov_b_norm = normalizar_scores(markov_bolas, todas_bolas_rango) if markov_bolas else {n: 0.5 for n in todas_bolas_rango}
 
     # Obtener pesos adaptativos históricos
     w_lstm, w_tendencia = obtener_pesos_adaptativos(tipo_sorteo)
 
-    # 3. Factor de coherencia Markoviana (paridad esperada según transición)
-    prob_impar = 0.5
-    markov_info = resultado.markov
-    if "paridad" in markov_info and "distribucion" in markov_info["paridad"]:
-        dist_p = markov_info["paridad"]["distribucion"]
-        if hasattr(dist_p, "get"):
-            prob_impar = float(dist_p.get("impar_dom", 0.5))
+    # Puntuación estadística combinada para Tendencia Pura (Tendencia + Bayesiano)
+    scores_estadistico = {
+        n: 0.65 * tend_norm[n] + 0.35 * bayes_norm[n]
+        for n in todas_bolas_rango
+    }
 
-    todas_bolas_rango = list(range(limites["min_num"], limites["max_num"] + 1))
+    # Ensemble Híbrido Adaptativo (4 modelos normalizados en escala homogénea)
+    scores_hibrido = {
+        n: (
+            w_lstm * (0.75 * lstm_norm[n] + 0.25 * markov_b_norm[n])
+            + w_tendencia * (0.55 * tend_norm[n] + 0.45 * bayes_norm[n])
+        )
+        for n in todas_bolas_rango
+    }
 
-    # C. Estrategia Híbrida Adaptativa optimizada con Markov
-    def score_hibrido(n: int) -> float:
-        p_lstm = lstm_probs.get(n, 0.0)
-        p_tend = tendencia_norm.get(n, 0.5)
-        base = float(w_lstm * p_lstm + w_tendencia * p_tend)
-        bono_m = ((prob_impar - 0.5) * 0.06) if (n % 2 != 0) else ((0.5 - prob_impar) * 0.06)
-        return base + bono_m
+    seed_base = (anio * 100 + semana) * 31 + sum(ord(ch) for ch in tipo_sorteo)
 
-    candidatos_hibridos = sorted(
-        todas_bolas_rango,
-        key=score_hibrido,
-        reverse=True
+    # Selección justa e independiente por estrategia (sin degradar ninguna a sobrantes)
+    # 1. LSTM Pura: elige su mejor combinación coherente desde el modelo neuronal
+    bolas_lstm = optimizar_combinacion(
+        scores=lstm_probs if lstm_probs else scores_estadistico,
+        rango=todas_bolas_rango,
+        cant_bolas=cant_bolas,
+        estadisticas_suma=est_suma,
+        markov_info=markov_info,
+        pmi_matriz=pmi_matriz,
+        seed=seed_base + 1,
     )
 
-    # Las 3 apuestas de un mismo boleto cubren bolas distintas del pool más fuerte.
-    # CORRECCIÓN ARQUITECTÓNICA: La combinación Híbrida Adaptativa (nuestro modelo estrella)
-    # ahora elige EN PRIMER LUGAR sus mejores bolas, asegurando la máxima calidad predictiva.
-    pool_boleto = candidatos_hibridos[: cant_bolas * 3]
+    # 2. Tendencia Pura: elige su mejor combinación coherente desde Tendencia + Bayesiano
+    bolas_tendencia = optimizar_combinacion(
+        scores=scores_estadistico,
+        rango=todas_bolas_rango,
+        cant_bolas=cant_bolas,
+        estadisticas_suma=est_suma,
+        markov_info=markov_info,
+        pmi_matriz=pmi_matriz,
+        bolas_penalizadas=set(bolas_lstm),
+        penalizacion_solape=0.06,
+        seed=seed_base + 2,
+    )
 
-    def _elegir_desde_pool(
-        claves_score: dict[int, float], disponibles: list[int]
-    ) -> list[int]:
-        seleccion = sorted(
-            disponibles,
-            key=lambda n: claves_score.get(n, 0.0),
-            reverse=True,
-        )[:cant_bolas]
-        return sorted(seleccion)
+    # 3. Híbrida Adaptativa: ensemble completo de 4 modelos con ligera diversificación de boleto
+    bolas_hibridas = optimizar_combinacion(
+        scores=scores_hibrido,
+        rango=todas_bolas_rango,
+        cant_bolas=cant_bolas,
+        estadisticas_suma=est_suma,
+        markov_info=markov_info,
+        pmi_matriz=pmi_matriz,
+        bolas_penalizadas=set(bolas_lstm) | set(bolas_tendencia),
+        penalizacion_solape=0.08,
+        seed=seed_base + 3,
+    )
 
-    restantes = pool_boleto
-    # 1. Híbrida Adaptativa elige primero del pool sus bolas favoritas
-    bolas_hibridas = _elegir_desde_pool({n: score_hibrido(n) for n in restantes}, restantes)
-    restantes = [n for n in restantes if n not in bolas_hibridas]
-    # 2. LSTM elige sus favoritas disponibles
-    bolas_lstm = _elegir_desde_pool(lstm_probs, restantes)
-    restantes = [n for n in restantes if n not in bolas_lstm]
-    # 3. Tendencia completa con sus preferidas del pool
-    bolas_tendencia = _elegir_desde_pool(tendencia_scores, restantes)
-
-    # 4. Generar números especiales combinando frecuencia histórica y retraso temporal (urgencia)
-    especiales_sugeridos: list[list[int]] = [[], [], []]
+    # 4. Generar números especiales respetando los bombos reales de cada sorteo
     cfg = config_por_tipo(tipo_sorteo)
     cols_esp = cfg["numeros_especiales"]
-
-    if cols_esp and not resultado.frecuencias_especiales.empty:
-        freq_esp = resultado.frecuencias_especiales.copy()
-        cant_esp = len(cols_esp)
-
-        # Analizar retraso temporal / urgencia de los números especiales
-        retrasos_esp: dict[int, pd.Timestamp] = {}
-        df_esp = df_desde_orm(tipo_sorteo)
-        if not df_esp.empty:
-            for col_e in cols_esp:
-                if col_e in df_esp.columns:
-                    for _, r in df_esp[["Fecha", col_e]].dropna().iterrows():
-                        val = int(r[col_e])
-                        f_sorteo = r["Fecha"]
-                        if val not in retrasos_esp or f_sorteo > retrasos_esp[val]:
-                            retrasos_esp[val] = f_sorteo
-
-        fecha_ref = pd.to_datetime(date.today())
-        max_freq = freq_esp["Frecuencia"].max() if not freq_esp.empty else 1
-        esp_scores = []
-        for _, row in freq_esp.iterrows():
-            num = int(row["Numero"])
-            frec = int(row["Frecuencia"])
-            ult = retrasos_esp.get(num, fecha_ref - pd.Timedelta(days=120))
-            dias_sin_salir = max(0, (fecha_ref - ult).days)
-            # Puntuación equilibrada: 55% retraso temporal (urgencia) + 45% frecuencia histórica
-            score = (dias_sin_salir / 60.0) * 0.55 + (frec / max_freq) * 0.45
-            esp_scores.append((num, score))
-
-        esp_scores.sort(key=lambda x: x[1], reverse=True)
-        esp_disponibles = [item[0] for item in esp_scores]
-
-        esp_usados: set[int] = set()
-        for i in range(3):
-            seleccion = []
-            for n in esp_disponibles:
-                if n not in esp_usados:
-                    esp_usados.add(n)
-                    seleccion.append(n)
-                    if len(seleccion) == cant_esp:
-                        break
-            if len(seleccion) < cant_esp:
-                for n in esp_disponibles:
-                    if n not in seleccion:
-                        seleccion.append(n)
-                        if len(seleccion) == cant_esp:
-                            break
-            especiales_sugeridos[i] = sorted(seleccion)
-    elif cols_esp:
-        # Fallback si no hay frecuencias especiales
-        cant_esp = len(cols_esp)
-        for i in range(3):
-            especiales_sugeridos[i] = list(range(1, cant_esp + 1))
+    especiales_sugeridos = _generar_especiales_sugeridos(
+        tipo_sorteo,
+        resultado,
+        [bolas_lstm, bolas_tendencia, bolas_hibridas],
+    )
 
     # Guardar las combinaciones
     CombinacionPredicha.objects.create(
@@ -1273,15 +2149,20 @@ def evaluar_predicciones_semana(sorteo: Sorteo) -> None:
 
 def entrenar_modelo_asincrono(tipo_sorteo: str) -> None:
     """
-    Inicia un hilo en segundo plano para reentrenar el modelo LSTM
-    del tipo de sorteo seleccionado sin bloquear el hilo principal.
+    Inicia un hilo en segundo plano protegido por lock por sorteo para reentrenar
+    el modelo neuronal sin bloquear el hilo principal ni causar condiciones de carrera.
 
     Args:
         tipo_sorteo (str): Tipo del sorteo a reentrenar.
     """
-    import threading
+    lock = _obtener_lock_entrenamiento(tipo_sorteo)
 
     def _tarea_entrenamiento():
+        if not lock.acquire(blocking=False):
+            logger.info(
+                f"Ya hay un reentrenamiento en curso para {tipo_sorteo}; se omite duplicado."
+            )
+            return
         try:
             logger.info(f"Iniciando reentrenamiento asíncrono para {tipo_sorteo}...")
             ejecutar_analisis(tipo_sorteo, entrenar=True)
@@ -1289,6 +2170,8 @@ def entrenar_modelo_asincrono(tipo_sorteo: str) -> None:
             logger.info(f"Reentrenamiento completado con éxito para {tipo_sorteo}.")
         except Exception as e:
             logger.error(f"Error en reentrenamiento asíncrono para {tipo_sorteo}: {e}", exc_info=True)
+        finally:
+            lock.release()
 
     t = threading.Thread(target=_tarea_entrenamiento, daemon=True)
     t.start()
